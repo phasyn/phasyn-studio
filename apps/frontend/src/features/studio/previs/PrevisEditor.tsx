@@ -1,18 +1,32 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { StudioPrevis, StudioPrevisLayer, StudioPrevisPose, StudioShot } from "@/api/generated/contracts";
 import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/controls";
 import { t } from "@/i18n";
+import { errorText } from "@/lib/errors";
+import { valuesEqual } from "@/lib/json";
 import { newLocalId } from "../references/ids";
+import { MAX_IMAGE_SOURCES, sourceIds } from "../model/drawings";
 import { useStudio } from "../studioContext";
+import { createPlayheadStore, usePlayheadFrame, type PlayheadStore } from "../hooks/playhead";
 import { NumberField } from "../components/fields";
 import { DEFAULT_SCENE, invalidScene, MAX_KEYS, MAX_LAYERS, sample, writeKey } from "./composition";
-import { PrevisCanvas } from "./PrevisCanvas";
+import { PrevisCanvas, RehearsalCanvas } from "./PrevisCanvas";
+import { DrawingStrip } from "./DrawingStrip";
+import type { DrawingSet } from "./trialDrawings";
+import { PlaceDrawings, type TrialPreview } from "./TrialDrawingsPanel";
 import { useLayerImages } from "./useLayerImages";
 import { PrevisPainter } from "./spacePainter";
 import { SpaceControls } from "./SpaceControls";
 import { AnimaticExport } from "./AnimaticExport";
 import { PrevisExport } from "./PrevisExport";
+import { BlockingPanel } from "./BlockingPanel";
+import { CutPreview } from "./CutPreview";
+import { cutsInto } from "./cutBlocking";
+import { blockingAt, canWrite, recordPin } from "./blocking";
+import { retainPins } from "./observations";
+import { METRE, rehearsal } from "./stageMotion";
+import { startPreview } from "./previewClock";
 
 function Field({
   label,
@@ -49,44 +63,81 @@ function Field({
 }
 
 export default function PrevisEditor({ shot }: { shot: StudioShot }) {
-  const { project, dispatch } = useStudio();
+  const { documentGeneration } = useStudio();
+  // Collecting verified outputs replaces the project document. Keep the receipt across that reload.
+  const [drawings, setDrawings] = useState<DrawingSet | null>(null);
+  return <EditSession key={shot.shot_id + "/" + String(documentGeneration)} shot={shot}
+    drawings={drawings} onSaved={setDrawings} />;
+}
+
+interface Snapshot { scene: StudioPrevis | undefined; target: string; frame: number }
+
+function LiveFrame({ clock, last, children }: {
+  clock: PlayheadStore; last: number; children: (frame: number) => React.ReactNode;
+}) {
+  return children(Math.min(last, usePlayheadFrame(clock)));
+}
+
+function EditSession({ shot, drawings, onSaved }: {
+  shot: StudioShot; drawings: DrawingSet | null; onSaved: (value: DrawingSet | null) => void;
+}) {
+  const { project, dispatch, flush } = useStudio();
   const [painter] = useState(() => new PrevisPainter());
   useEffect(() => () => { painter.dispose(); }, [painter]);
   const scene = shot.previs ?? DEFAULT_SCENE;
+  const [before, setBefore] = useState<Snapshot[]>([]);
+  const [after, setAfter] = useState<Snapshot[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState<Snapshot | null>(null);
+  const [saveError, setSaveError] = useState("");
   const library = project.library ?? [];
-  const [target, setTarget] = useState<string>("camera");
+  const [target, setTarget] = useState(() => scene.layers.find(l => (l.drawings?.length ?? 0) > 0)?.id ??
+    scene.layers.find(l => l.kind === "image")?.id ?? "camera");
+  const [page, setPage] = useState<"layers" | "cuts" | "export">("layers");
+  const [actor, setActor] = useState("");
+  const output = page === "export";
+  const [preview, setPreview] = useState<TrialPreview | null>(null);
+  const blocking = page === "cuts";
+  const [cutId, setCutId] = useState("");
+  const [spatial, setSpatial] = useState(false);
+  const cuts = useMemo(() => blocking ? cutsInto(project, shot) : [], [blocking, project, shot]);
+  const cut = cuts.find(c => c.id === cutId) ?? cuts[0];
   const [frame, setFrame] = useState(0);
+  const [clock] = useState(createPlayheadStore);
   const [playing, setPlaying] = useState(false);
-  const animationRef = useRef(0);
-  useEffect(() => () => { cancelAnimationFrame(animationRef.current); }, []);
+  const animationRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => { animationRef.current?.(); }, []);
   const pause = () => {
-    cancelAnimationFrame(animationRef.current);
+    animationRef.current?.();
+    animationRef.current = null;
+    setFrame(clock.getFrame());
     setPlaying(false);
   };
   const seekFrame = (value: number) => {
     pause();
+    clock.setFrame(value);
     setFrame(value);
   };
   const [itemId, setItemId] = useState("");
   const [depth, setDepth] = useState(false);
   const lastFrame = shot.frames - 1,
     at = Math.min(lastFrame, frame);
+  const { width, height, fps } = project.format;
+  const proxy = blocking && spatial ? scene.blocking : undefined;
   const play = () => {
     if (playing) {
       pause();
       return;
     }
     const start = at === lastFrame ? 0 : at;
-    const began = performance.now();
-    const fps = project.format.fps.num / project.format.fps.den;
+    const period = 1000 * fps.den / fps.num;
+    clock.setFrame(start);
     setPlaying(true);
-    const tick = (now: number) => {
-      const next = Math.min(lastFrame, start + Math.floor(((now - began) * fps) / 1000));
-      setFrame(next);
-      if (next < lastFrame) animationRef.current = requestAnimationFrame(tick);
-      else setPlaying(false);
-    };
-    animationRef.current = requestAnimationFrame(tick);
+    animationRef.current = startPreview(start, lastFrame, period, next => {
+      clock.setFrame(next);
+      if (!blocking || next === lastFrame) setFrame(next);
+      if (next === lastFrame) setPlaying(false);
+    });
   };
   const layerIndex = scene.layers.findIndex((layer) => layer.id === target);
   const layer = scene.layers[layerIndex];
@@ -96,7 +147,47 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
     canKey = isKey || keys.length < MAX_KEYS;
   const { images, problem, loading } = useLayerImages(scene, library);
   const issue = invalidScene(scene) ?? problem ?? (loading ? t("正在讀取預演素材…") : null);
-  const update = (previs: StudioPrevis) => { dispatch({ type: "updateShot", shotId: shot.shot_id, patch: { previs } }); };
+  const now = (): Snapshot => ({ scene: shot.previs, target, frame: Math.min(lastFrame, clock.getFrame()) });
+  const update = (previs: StudioPrevis) => {
+    if (valuesEqual(shot.previs, previs)) return;
+    setBefore([...before.slice(-63), now()]);
+    setAfter([]);
+    setSaveError("");
+    dispatch({ type: "updateShot", shotId: shot.shot_id, patch: { previs: retainPins(scene, previs) } });
+  };
+  const setStage = (stage: StudioPrevis["blocking"]) => {
+    pause();
+    const next = { ...scene };
+    if (stage) next.blocking = stage;
+    else delete next.blocking;
+    update(next);
+  };
+  const selectedActor = scene.blocking?.actors.find(a => a.id === actor) ?? scene.blocking?.actors[0];
+  const travel = (redo: boolean) => {
+    const goal = (redo ? after : before).at(-1);
+    if (!goal) return;
+    setBefore(redo ? [...before, now()] : before.slice(0, -1));
+    setAfter(redo ? after.slice(0, -1) : [...after, now()]);
+    setSaveError("");
+    seekFrame(Math.min(lastFrame, goal.frame));
+    setTarget(goal.target);
+    if (goal.scene) dispatch({ type: "updateShot", shotId: shot.shot_id, patch: { previs: goal.scene } });
+    else dispatch({ type: "clearPrevis", shotId: shot.shot_id });
+  };
+  const save = async () => {
+    setSaving(true);
+    setSaveError("");
+    setSaved(null);
+    const snapshot = now();
+    try {
+      await flush();
+      setSaved(snapshot);
+    } catch (cause) {
+      setSaveError(errorText(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
   const layerChange = (patch: Partial<StudioPrevisLayer>) => { update({ ...scene, layers: scene.layers.map((l, i) => (i === layerIndex ? { ...l, ...patch } : l)) }); };
   const setKeys = (next: StudioPrevisPose[]) => {
     if (layer) layerChange({ keys: next });
@@ -107,10 +198,14 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
     if (canKey) setKeys(writeKey(keys, next));
   };
   const libraryImages = library.filter((i) => i.kind === "image");
-  const add = (kind: StudioPrevisLayer["kind"]) => {
+  const sources = sourceIds(scene);
+  const selectedImage = libraryImages.find((i) => i.item_id === itemId);
+  const canAddImage = selectedImage !== undefined && scene.layers.length < MAX_LAYERS &&
+    (sources.has(itemId) || sources.size < MAX_IMAGE_SOURCES);
+  const add = (kind: StudioPrevisLayer["kind"], fullFrame = false) => {
     if (scene.layers.length >= MAX_LAYERS) return;
-    const item = libraryImages.find((i) => i.item_id === itemId);
-    if (kind === "image" && !item) return;
+    const item = selectedImage;
+    if (kind === "image" && !canAddImage) return;
     const id = newLocalId("plane"),
       name =
         kind === "image" ? (item?.name ?? "").slice(0, 80) : kind === "puppet" ? t("立體人偶") : kind === "figure" ? t("角色剪影") : t("色塊");
@@ -120,10 +215,11 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
       kind,
       item_id: kind === "image" ? itemId : null,
       color: kind === "rectangle" ? "#688aa1" : "#f1bd79",
-      keys: [{ frame: 0, x: 50, y: 50, scale: kind === "figure" ? 64 : kind === "puppet" ? 76 : 44 }],
+      keys: [{ frame: 0, x: 50, y: 50, scale: fullFrame ? 100 : kind === "figure" ? 64 : kind === "puppet" ? 76 : 44 }],
     };
     update({ ...scene, projection: kind === "puppet" ? "stage3d" : scene.projection, layers: [...scene.layers, next] });
     setTarget(id);
+    if (fullFrame) seekFrame(0);
   };
   const move = (by: number) => {
     const to = layerIndex + by;
@@ -139,36 +235,95 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
       setTarget("camera");
     }
   };
+  const editorRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // A drag can leave focus on the dialog. A drawing action can disable or remove its own button.
+    // Recover focus locally after that edit without taking shortcuts from text fields or other dialogs.
+    const host = editorRef.current;
+    if (!host || (before.length === 0 && after.length === 0) || host.closest('[aria-hidden="true"],[inert]')) return;
+    const { activeElement, body } = host.ownerDocument;
+    if (activeElement === body || activeElement === host.closest('[role="dialog"]') ||
+        (host.contains(activeElement) && activeElement?.matches(":disabled") === true)) {
+      host.focus({ preventScroll: true });
+    }
+  }, [before, after]);
+  useEffect(() => {
+    const host = editorRef.current;
+    if (!host) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
+      if (event.target instanceof HTMLElement && event.target.closest("input:not([type=range]),textarea,select,[contenteditable]")) return;
+      const key = event.key.toLowerCase();
+      if (key === "z" || key === "y") {
+        event.preventDefault();
+        travel(event.shiftKey || key === "y");
+      }
+    };
+    host.addEventListener("keydown", shortcut);
+    return () => { host.removeEventListener("keydown", shortcut); };
+  });
   return (
-    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_17rem]">
-      <div className="grid min-w-0 content-start gap-3 lg:sticky lg:top-0 lg:self-start">
-        <PrevisCanvas
+    <div ref={editorRef} tabIndex={-1} className="grid min-w-0 gap-4 lg:h-[min(74dvh,48rem)] lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="grid min-h-0 min-w-0 content-start gap-2 lg:overflow-y-auto lg:pr-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" aria-disabled={before.length === 0} className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+            onClick={() => { travel(false); }}>{t("復原")}</Button>
+          <Button size="sm" aria-disabled={after.length === 0} className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+            onClick={() => { travel(true); }}>{t("重做")}</Button>
+          {blocking && scene.blocking && <Button size="sm" aria-pressed={spatial}
+            variant={spatial ? "secondary" : "quiet"} onClick={() => { setSpatial(!spatial); }}>
+            {spatial ? t("看原畫") : t("立體走位")}
+          </Button>}
+          <Button size="sm" className="ml-auto" pending={saving} onClick={() => { void save(); }}>
+            {saving ? t("儲存中…") : t("儲存分鏡")}
+          </Button>
+          {saved && valuesEqual(saved.scene, shot.previs) && <span role="status" className="text-caption">{t("已儲存")}</span>}
+        </div>
+        {saveError !== "" && <p role="alert" className="text-warning">{saveError}</p>}
+        <LiveFrame clock={clock} last={lastFrame}>{live => <>
+        <div className="relative min-w-0">
+        {proxy ? <RehearsalCanvas scene={rehearsal(proxy, live, width / height, fps.num / fps.den)}
+          gridUnit={METRE} width={width} height={height} frame={live} /> : <PrevisCanvas
+          playing={playing}
           painter={painter}
           scene={scene}
           images={images}
           width={project.format.width}
           height={project.format.height}
-          frame={at}
-          layerIndex={layerIndex}
-          depth={depth}
+          frame={live}
+          layerIndex={blocking ? -1 : layerIndex}
+          pins={blocking && !playing && scene.layers.length && scene.blocking && selectedActor ? {
+            stage: scene.blocking, beat: blockingAt(scene.blocking, live), enabled: canWrite(scene.blocking, live),
+            selected: selectedActor.id, label: t("在畫面標記 {name}", { name: selectedActor.name }),
+            record: (x, y) => { if (scene.blocking) setStage(recordPin(scene.blocking, live, selectedActor.id, { x, y })); },
+          } : undefined}
+          depth={!blocking && depth}
           problem={issue}
           canKey={canKey}
           onMove={setPose}
-        />
+        />}
+        {output && !playing && preview && <figure className="pointer-events-none absolute inset-0 rounded-md bg-stage">
+          <img key={preview.src} src={preview.src} alt={preview.label} className="size-full rounded-md object-contain"
+            onError={() => { setPreview(null); }} />
+          <figcaption className="absolute bottom-2 left-2 rounded-md bg-canvas px-2 py-1 text-caption">{t("試拍原畫")} · {preview.label}</figcaption>
+        </figure>}
+        </div>
         <div className="flex flex-wrap items-end gap-3">
           <Button size="sm" onClick={play}>
             {playing ? t("暫停預演") : t("播放預演")}
           </Button>
-          <Field label={t("預演影格")} value={at} min={0} max={lastFrame} onChange={(v) => { seekFrame(Math.round(v)); }} />
+          <div className="w-20">
+            <Field label={t("預演影格")} value={live} min={0} max={lastFrame} onChange={(v) => { seekFrame(Math.round(v)); }} />
+          </div>
           <label className="min-w-32 flex-1 text-caption">
-            {t("鏡頭時間（秒）")} · {((at * project.format.fps.den) / project.format.fps.num).toFixed(3)}
+            {t("鏡頭時間（秒）")} · {((live * project.format.fps.den) / project.format.fps.num).toFixed(3)}
             <input
               aria-label={t("預演播放頭")}
               type="range"
               className="block w-full"
               min={0}
               max={lastFrame}
-              value={at}
+              value={live}
               onChange={(e) => { seekFrame(e.currentTarget.valueAsNumber); }}
             />
           </label>
@@ -179,6 +334,41 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
             {t("最後一格")}
           </Button>
         </div>
+        </>}</LiveFrame>
+        {drawings && <PlaceDrawings key={drawings.run} set={drawings} shot={shot} dismiss={() => { onSaved(null); }}
+          apply={(next, frame) => {
+            update(next);
+            seekFrame(frame);
+            setTarget(next.layers[0]?.id ?? "camera");
+            setPage("layers");
+          }} />}
+        {proxy && <p className="text-caption text-fg-secondary">{t("人偶只示範路線、朝向和步速，試拍仍使用原畫。")}</p>}
+        {cut && <CutPreview cut={cut} shot={shot} painter={painter} />}
+        {!blocking && layer?.kind === "image" && (
+          <DrawingStrip scene={scene} layer={layer} images={images} at={at} last={lastFrame}
+            item={selectedImage?.item_id ?? ""} onSeek={seekFrame}
+            onChange={(next, time) => {
+              seekFrame(time);
+              update({ ...scene, layers: scene.layers.map((old, i) => i === layerIndex ? next : old) });
+            }} />
+        )}
+      </div>
+      <div className="grid min-h-0 min-w-0 grid-rows-[auto_minmax(0,1fr)] gap-3">
+        <div className="grid grid-cols-[1fr_auto_1fr] gap-1 rounded-lg bg-sunken p-1">
+          <Button size="sm" variant={page === "layers" ? "secondary" : "quiet"} aria-pressed={page === "layers"}
+            onClick={() => { pause(); setPage("layers"); }}>{t("圖層與機位")}</Button>
+          <Button size="sm" variant={blocking ? "secondary" : "quiet"} aria-pressed={blocking}
+            onClick={() => { pause(); setPage("cuts"); }}>{t("走位接鏡")}</Button>
+          <Button size="sm" variant={output ? "secondary" : "quiet"} aria-pressed={output}
+            onClick={() => { pause(); setPage("export"); }}>{t("試拍與輸出")}</Button>
+        </div>
+        <div className={blocking ? "min-w-0 lg:overflow-y-auto lg:pr-1" : "hidden"}>
+          {blocking && <LiveFrame clock={clock} last={lastFrame}>{live =>
+            <BlockingPanel project={project} shot={shot} at={live} playing={playing} selected={actor} choose={setActor}
+              update={setStage} seek={seekFrame} cut={cut} cuts={cuts} setCutId={setCutId} />}
+          </LiveFrame>}
+        </div>
+        <div className={output ? "grid min-w-0 content-start gap-3 lg:overflow-y-auto lg:pr-1" : "hidden"}>
         <label className="flex items-center gap-2 text-data">
           <input type="checkbox" checked={depth} onChange={(e) => { setDepth(e.target.checked); }} />
           {scene.projection === "stage3d" ? t("鏡頭深度（0.15–14 公尺，近白遠黑）") : t("分層深度（近白遠黑）")}
@@ -193,9 +383,10 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
           blocked={Boolean(issue) || !scene.layers.length}
         />
         <AnimaticExport key={shot.shot_id} shot={shot} scene={scene} painter={painter} depth={depth} images={images}
+          visible={output} seek={seekFrame} onSaved={onSaved} preview={setPreview}
           blocked={Boolean(issue) || !scene.layers.length} />
       </div>
-      <div className="grid content-start gap-3">
+      <div className={page !== "layers" ? "hidden" : "grid min-w-0 content-start gap-3 lg:overflow-y-auto lg:pr-1"}>
         <label className="grid gap-1 text-caption">
           {t("預演投影")}
           <Select
@@ -238,9 +429,14 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
             ))}
           </Select>
         </label>
-        <Button size="sm" disabled={!itemId || scene.layers.length >= MAX_LAYERS} onClick={() => { add("image"); }}>
-          {t("加入圖片圖層")}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={!canAddImage} onClick={() => { add("image", true); }}>
+            {t("加入原畫軌")}
+          </Button>
+          <Button size="sm" disabled={!canAddImage} onClick={() => { add("image"); }}>
+            {t("加入圖片圖層")}
+          </Button>
+        </div>
         <label className="grid gap-1 text-caption">
           {t("編輯相機或圖層（由後至前）")}
           <Select compact value={layer?.id ?? "camera"} onChange={(e) => { setTarget(e.target.value); }}>
@@ -340,6 +536,7 @@ export default function PrevisEditor({ shot }: { shot: StudioShot }) {
             </div>
           </>
         ) : null}
+      </div>
       </div>
     </div>
   );

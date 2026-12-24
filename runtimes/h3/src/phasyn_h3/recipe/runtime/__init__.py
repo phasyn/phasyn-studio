@@ -22,7 +22,7 @@ SGLANG_REPOSITORY = "https://github.com/sgl-project/sglang"
 SGLANG_BUILT_VERSION = "0.5.6.post3.dev12079+gde487f803"
 # Recipe identity, not the package version: it is hashed into every bundle's ``adapter_digest``
 # (stages/common.py), so changing it changes bundle identities. Bump it only with a numeric recipe change.
-SHIM_VERSION = "1.0.0"
+SHIM_VERSION = "1.1.0"
 PROVIDER_VERSION = f"{SHIM_VERSION}+sglang.{SGLANG_SOURCE_REVISION}"
 
 __all__ = [

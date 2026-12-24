@@ -24,6 +24,7 @@ dependencies = [
 "h3.video_decode" = "phasyn_h3.providers:VideoDecodeProvider"
 "h3.audio_decode" = "phasyn_h3.providers:AudioDecodeProvider"
 "h3.lora_train" = "phasyn_h3.lora_train:LoraTrainProvider"
+"h3.lora_target" = "phasyn_h3.lora_target:LoraTargetProvider"
 
 [project.scripts]
 # GPU runtime tools (run them with the tuple's interpreter, e.g. deploy/runtimes/x86_64/.venv/bin/…)

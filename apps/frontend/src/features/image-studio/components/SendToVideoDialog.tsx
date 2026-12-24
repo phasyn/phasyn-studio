@@ -1,6 +1,6 @@
 // 「用在影片鏡頭」：選同一個專案的影片鏡頭（或新增一個），把這個 take 的白底版當 ref2va 參考圖或 fl2va 首幀（比例必須與專案
 // 畫面相同，否則 H3 會把首幀拉伸變形：停用並說明）。白底版還不在素材庫時一併加入。鏡頭的運算路由不是對應的元件組合時，可以一起
-// 改成使用者選的元件組合（預設選第一個就緒的；也可以選「不改」）。套用後可以先保存再切到影片 Studio 的那個鏡頭。
+// 改成使用者選的元件組合（預設選就緒的 H3 PAI 8 步；也可以選「不改」）。套用後可以先保存再切到影片 Studio 的那個鏡頭。
 import { CircleCheck, Clapperboard, Film, ImagePlus, Link2, Plus } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -8,7 +8,7 @@ import { Select } from "@/components/ui/controls";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { CHOICE_BASE, CHOICE_IDLE, CHOICE_SELECTED, RISE_IN } from "@/components/ui/look";
 import { cn } from "@/lib/cn";
-import { defaultRouteFor, newLocalId, newShot } from "@/features/studio";
+import { defaultRouteFor, newLocalId, newShot, pickDefaultRoute, UNASSIGNED_ROUTE } from "@/features/studio";
 import { useImageStudio } from "../imageStudioContext";
 import { whiteItemId } from "../model/reconcile";
 import { attachFirstFrame, attachReference, firstFrameBlockedReason, routesFor, videoShotOptions, whiteLibraryItem, type VideoUse } from "../model/sendToVideo";
@@ -41,9 +41,9 @@ function Body({ shot, take, onDone, onCancel }: { shot: StudioImageShot; take: S
   const targetId = selected?.blocked === null ? selected.shot.shot_id : target === NEW_SHOT ? NEW_SHOT : null;
   const candidates = routesFor(use, engine.videoRoutes);
   const needsRoute = target === NEW_SHOT || (selected?.route?.capability ?? null) !== use;
-  const preferred = candidates.find((route) => route.ready) ?? candidates[0];
+  const preferred = pickDefaultRoute(candidates);
   const [routeChoice, setRouteChoice] = useState<string | null>(null);
-  const route = needsRoute ? (routeChoice ?? preferred?.id ?? KEEP_ROUTE) : KEEP_ROUTE;
+  const route = needsRoute ? (routeChoice ?? preferred?.id ?? (target === NEW_SHOT ? UNASSIGNED_ROUTE : KEEP_ROUTE)) : KEEP_ROUTE;
   const fl2vaBlocked = firstFrameBlockedReason(project, white.item);
   const blocked = white.problem ?? (use === "fl2va" ? fl2vaBlocked : null) ?? (targetId === null ? t("選一個可以使用的影片鏡頭") : null);
 
@@ -165,6 +165,7 @@ function Body({ shot, take, onDone, onCancel }: { shot: StudioImageShot; take: S
           <label className="grid gap-1 text-caption font-medium text-fg-secondary">
             {target === NEW_SHOT ? t("新鏡頭的運算路由") : t("同時把這個鏡頭的運算路由改成 {use} 元件組合", { use })}
             <Select compact value={route} onChange={(event) => { setRouteChoice(event.target.value); }}>
+              {route === UNASSIGNED_ROUTE ? <option value={UNASSIGNED_ROUTE}>{t("請選擇運算路由")}</option> : null}
               <option value={KEEP_ROUTE}>{target === NEW_SHOT ? t("專案預設（之後在 Video Studio 改）") : t("不改（之後在 Video Studio 改）")}</option>
               {candidates.map((item) => (
                 <option key={item.id} value={item.id}>
@@ -174,7 +175,7 @@ function Body({ shot, take, onDone, onCancel }: { shot: StudioImageShot; take: S
               ))}
             </Select>
             {candidates.length === 0 ? <span className="font-normal text-warning">{t("還沒有 {use} 的元件組合：到「元件修改・元件組合」建立後才能渲染。", { use })}</span> : null}
-            {route !== KEEP_ROUTE && preferred ? (
+            {route !== KEEP_ROUTE && route !== UNASSIGNED_ROUTE ? (
               <span className="flex items-center gap-1.5 font-normal text-fg-tertiary">
                 <ReadyDot ready={candidates.find((item) => item.id === route)?.ready ?? false} />
                 {candidates.find((item) => item.id === route)?.summary ?? ""}

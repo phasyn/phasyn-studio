@@ -77,6 +77,14 @@ PARAMS: dict[str, dict[str, Any]] = {
     "timestep_bins": {**_INT, "minimum": 1, "maximum": 64, "default": 16},
     "sigma_min": {"type": "number", "minimum": 0, "maximum": 0.99, "default": 0.0},
     "seed": {**_INT, "minimum": 0, "default": 20261121},
+    # flow: velocity regression on the clips; flow_dpo: preference pairs (clips marked preference.pair/side)
+    "objective": {"type": "string", "enum": ["flow", "flow_dpo"], "default": "flow"},
+    "dpo_beta": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "maximum": 100000,
+        "default": 500.0,
+    },
     "checkpoint_seconds": {
         "type": "number",
         "minimum": 60,
@@ -228,6 +236,53 @@ def _chart(curve: list[dict[str, float]], note: str) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+TARGET_CACHE = "cache"
+
+
+def target_cache(data_dir: str | Path) -> Path:
+    """The Node's cache of clip target latents, shared by every job and by ``h3.lora_target`` on that Node."""
+    return Path(data_dir) / "lora-training" / TARGET_CACHE
+
+
+def target_key(vae_dir: Path, frames: Any) -> str:
+    """A clip's training target is fixed by its decoded frames, the VAE and the encode recipe.
+
+    The decoded pixels, not the file bytes: two cuts of the same window are pixel-identical but their container
+    headers differ, so a key on the file would never match across jobs.
+    """
+    from .recipe.runtime.training import target  # noqa: PLC0415 - Keep runtime initialization on the operation that needs it.
+
+    weights = vae_dir / "source" / "model.safetensors"
+    ident = [
+        hashlib.sha256(frames.tobytes()).hexdigest(),
+        [int(v) for v in frames.shape],
+        target.FRAMES_PER_PASS,
+        "fp32",
+        hashlib.sha256((vae_dir / "config.json").read_bytes()).hexdigest(),
+        weights.stat().st_size,
+    ]
+    return "target-" + hashlib.sha256(json.dumps(ident).encode()).hexdigest()[:40]
+
+
+def _load_target(path: Path) -> Any:
+    """Cached target latents, or None."""
+    if not path.exists():
+        return None
+    from safetensors.torch import load_file
+
+    return load_file(str(path))["latents"]
+
+
+def _store_target(path: Path, latents: Any) -> None:
+    """Keep target latents for later jobs on the same clips (written whole, then renamed)."""
+    from safetensors.torch import save_file
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    save_file({"latents": latents.contiguous()}, str(tmp))
+    tmp.replace(path)
 
 
 def _hooks(
@@ -424,9 +479,9 @@ class LoraTrainProvider(BaseProvider):
         ]
         if todo:
             silence = self._silence(ctx, doc)
-            encoder = target.TargetEncoder(
-                _under(self.root, self.opts["vae_dir"]), self.rt.device
-            )
+            vae_dir = _under(self.root, self.opts["vae_dir"])
+            cache = target_cache(self.host.data_dir)
+            encoder: Any = None
             try:
                 for n, clip in enumerate(todo):
                     ctx.check_cancelled()
@@ -435,7 +490,17 @@ class LoraTrainProvider(BaseProvider):
                         int(doc["width"]),
                         int(doc["height"]),
                     )
-                    latents = encoder.encode(frames)
+                    key = cache / f"{target_key(vae_dir, frames)}.safetensors"
+                    latents = _load_target(key)
+                    if latents is None and clip.get("target"):
+                        # encoded during the encode phase (h3.lora_target): load it and keep it for later jobs
+                        latents = _load_target(ctx.resolve_file(clip["target"]))
+                        _store_target(key, latents)
+                    if latents is None:
+                        if encoder is None:
+                            encoder = target.TargetEncoder(vae_dir, self.rt.device)
+                        latents = encoder.encode(frames)
+                        _store_target(key, latents)
                     vman, vpay = _bundle_paths(ctx, clip["video_references"])
                     video = references.load_partial(vman, vpay, scope="visual")
                     merged = references.merge_partials(
@@ -453,6 +518,7 @@ class LoraTrainProvider(BaseProvider):
                         target_audio=silence,
                         loss_masks=clip.get("loss_masks") or [],
                         out=out_dir / f"{clip['clip_id']}.safetensors",
+                        preference=clip.get("preference"),
                     )
                     if ctx.preview_enabled:
                         note = f"準備訓練資料 {n + 1}/{len(todo)}"
@@ -466,7 +532,8 @@ class LoraTrainProvider(BaseProvider):
                             note=note,
                         )
             finally:
-                encoder.close()
+                if encoder is not None:
+                    encoder.close()
         return [
             (out_dir / f"{c['clip_id']}.safetensors", str(c["source_id"]))
             for c in doc["clips"]

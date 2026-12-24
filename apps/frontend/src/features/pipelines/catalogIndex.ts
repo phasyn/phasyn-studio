@@ -1,11 +1,14 @@
 // 目錄查詢：(node_id, component_id) → descriptor；元件選單選項（含 kind、就緒狀態與載入 revision）。
-import { componentEntries, providerFor, type NodeView, type ProviderIndex } from "@/api/catalog";
+import { componentEntries, componentUsable, providerFor, type NodeView, type ProviderIndex } from "@/api/catalog";
 import type { Catalog, ComponentDescriptor, ProviderInfo } from "@/api/generated/contracts";
 import { statusSpec } from "@/components/common/statusSpec";
+import { isPai8Dit } from "@/lib/ditSampling";
 import { namesExperiment } from "@/lib/experimental";
 import { componentVariant } from "@/lib/h3Variant";
+import { isRecord } from "@/lib/json";
 import { isTestProvider } from "./instancePickerModel";
 import type { DescriptorLookup } from "./pipelineModel";
+import type { TemplateId, TemplateSlot } from "./templates";
 import { t } from "@/i18n";
 
 export function makeLookup(catalog: Catalog | undefined): DescriptorLookup {
@@ -75,7 +78,7 @@ function experimentRank(option: ComponentOption): number {
 }
 
 /**
- * 範本某一步（或正式解碼）可選的元件，第一個就是預設：依 kinds 的順序（第一個是建議），同 kind 時正式元件先於實驗／研究元件，
+ * 範本某一步（或正式解碼）可選的元件：依 kinds 的順序（第一個是建議），同 kind 時正式元件先於實驗／研究元件，
  * 再依就緒 → 在線 → 其他。
  * 測試／合成元件不列出。`outputType`：元件還要宣告一個該 type_id 的輸出埠，用來分辨同一個 kind 的不同用途
  * （影像與聲音的參考編碼都是 reference.encode，差別只在輸出）。
@@ -93,6 +96,23 @@ export function slotCandidates(options: readonly ComponentOption[], kinds: reado
         (outputType === undefined || option.descriptor.outputs.some((port) => port.type_id === outputType)),
     )
     .sort((a, b) => variantRank(a) - variantRank(b) || kinds.indexOf(a.kind ?? "") - kinds.indexOf(b.kind ?? "") || experimentRank(a) - experimentRank(b) || readinessRank(a) - readinessRank(b));
+}
+
+const H3_PROVIDERS: Readonly<Record<string, string>> = {
+  conditioning: "h3.conditioning", ref_visual: "h3.video_encode", ref_audio: "h3.audio_encode",
+  denoise: "h3.dit", video: "h3.video_decode", audio: "h3.audio_decode", mux: "media.mux",
+};
+
+/** Keep manual alternatives visible, but leave a missing native video slot unselected. */
+export function templateDefault(template: TemplateId, slot: TemplateSlot, candidates: readonly ComponentOption[]): ComponentOption | null {
+  if (template !== "generation" && template !== "reference") return candidates[0] ?? null;
+  return candidates.find((option) => {
+    const component = option.descriptor;
+    if (component.provider_id !== H3_PROVIDERS[slot.id] || experimentRank(option) !== 0 || option.node.stale || !componentUsable(component)) return false;
+    const placement = component.limits?.["studio"];
+    if (isRecord(placement) && placement["render"] === false) return false;
+    return slot.variant === undefined || isPai8Dit(component, slot.variant);
+  }) ?? null;
 }
 
 /** 某 kind 的元件：就緒者優先、離線 Node 殿後。 */

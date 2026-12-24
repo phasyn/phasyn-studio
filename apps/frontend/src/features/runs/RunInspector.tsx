@@ -11,6 +11,7 @@ import { EntityHeader, PropertyGrid, PropertyRow, PropertySection } from "@/comp
 import { providerKind } from "@/components/workbench/kinds";
 import type { DescriptorLookup } from "@/features/pipelines";
 import { Elapsed } from "./Elapsed";
+import { CachedBadge, OutputCacheValue } from "./OutputCacheView";
 import { stepErrorTitle } from "./runModel";
 import { TypedValueView } from "./TypedValueView";
 import { recordingPath, runPath } from "@/app/paths";
@@ -40,7 +41,12 @@ export function StepInspector({
         {...(kind.art === undefined ? {} : { art: kind.art })}
         tone={kind.tone}
         title={<code className="machine">{step.step_id}</code>}
-        status={<StatusBadge kind="step" value={step.state} />}
+        status={
+          <span className="inline-flex flex-wrap items-center gap-1">
+            <StatusBadge kind="step" value={step.state} />
+            <CachedBadge step={step} />
+          </span>
+        }
         description={
           <>
             {descriptor ? `${kind.label} · ` : null}
@@ -74,6 +80,11 @@ export function StepInspector({
                 <span className="text-fg-tertiary">{step.state === "running" ? t("步驟結束後才有") : "—"}</span>
               )}
             </PropertyRow>
+            {step.output_cache ? (
+              <PropertyRow label={t("輸出快取")}>
+                <OutputCacheValue step={step} />
+              </PropertyRow>
+            ) : null}
             <PropertyRow label="load revision" mono>
               {step.load_revision === null ? "—" : `#${String(step.load_revision)}`}
             </PropertyRow>

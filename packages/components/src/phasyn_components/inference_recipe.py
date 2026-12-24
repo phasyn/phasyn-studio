@@ -525,6 +525,8 @@ def _resolved_step(
             "recording.context.settings" if evidence.context.get("settings") else None
         ),
         "state": step.get("state"),
+        # a step output cache hit sent no call: the outputs and settings are those of the call named here
+        "output_cache": step.get("output_cache"),
         "call_id": step.get("call_id"),
         "source_revision": _at(evidence.context, "environment", "source_revision"),
         "runtime_id": _at(evidence.context, "environment", "runtime_id"),

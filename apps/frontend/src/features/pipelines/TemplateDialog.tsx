@@ -9,7 +9,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { cn } from "@/lib/cn";
 import { componentVariant } from "@/lib/h3Variant";
 import { localIdError, uniqueName } from "@/lib/ids";
-import { componentOptions, readinessText, slotCandidates, type ComponentOption } from "./catalogIndex";
+import { componentOptions, readinessText, slotCandidates, templateDefault, type ComponentOption } from "./catalogIndex";
 import { LIFT_CARD, SELECTED_ITEM } from "./presentation";
 import { buildFromTemplate, TEMPLATES, templateById, type TemplateId, type TemplateSlot } from "./templates";
 import { t } from "@/i18n";
@@ -37,7 +37,7 @@ function TemplateForm({
   const options = componentOptions(catalog.data, providers);
   const [templateId, setTemplateId] = useState<TemplateId>("generation");
   const [choices, setChoices] = useState<Record<string, string>>({});
-  const [includeAudio, setIncludeAudio] = useState(false);
+  const [includeAudio, setIncludeAudio] = useState(true);
   const [ids, setIds] = useState<Partial<Record<TemplateId, string>>>({});
   const [labels, setLabels] = useState<Partial<Record<TemplateId, string>>>({});
   const spec = templateById(templateId);
@@ -49,11 +49,13 @@ function TemplateForm({
   const selectedFor = (slot: TemplateSlot): ComponentOption | null => {
     const candidates = candidatesFor(slot);
     const chosen = choices[`${templateId}:${slot.id}`];
-    return candidates.find((option) => option.value === chosen) ?? candidates[0] ?? null;
+    return chosen === undefined ? templateDefault(templateId, slot, candidates) : candidates.find((option) => option.value === chosen) ?? null;
   };
-  const missing = activeSlots.filter((slot) => selectedFor(slot) === null);
+  const missing = activeSlots.find((slot) => selectedFor(slot) === null);
   const idError = localIdError(pipelineId, "pipeline_id ");
-  const blockReason = missing.length > 0 ? t("目錄中沒有可用於「{value}」的元件", { value: missing[0]?.label ?? "" }) : idError;
+  const blockReason = !missing ? idError : candidatesFor(missing).length === 0
+    ? t("目錄中沒有可用於「{value}」的元件", { value: missing.label })
+    : t("{sid}：尚未選擇元件", { sid: missing.id });
 
   const create = () => {
     if (blockReason != null && blockReason !== "") return;
@@ -111,6 +113,7 @@ function TemplateForm({
                   </p>
                 ) : (
                   <Select id={id} value={selected?.value ?? ""} onChange={(event) => { setChoices({ ...choices, [`${templateId}:${slot.id}`]: event.target.value }); }}>
+                    {!selected ? <option value="" disabled>{t("（未選擇）")}</option> : null}
                     {candidates.map((option) => (
                       <option key={option.value} value={option.value}>
                         <T source={"{label} / {value}（{component_id}）· {kind} · {option}"} values={{ label: option.node.label, value: option.descriptor.label || option.descriptor.component_id, component_id: option.descriptor.component_id, kind: option.kind, option: readinessText(option) }} />

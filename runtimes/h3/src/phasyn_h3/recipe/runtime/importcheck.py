@@ -73,14 +73,26 @@ def missing_imports(root: Path = PACKAGE_DIR) -> tuple[int, list[dict[str, str]]
             continue
         for name in sorted(names):
             checked += 1
-            if not hasattr(mod, name):
-                with RuntimeObservation() as symbol_import:
-                    importlib.import_module(f"{module}.{name}")
-                if symbol_import.error is not None:
-                    failures.append(
-                        {"module": module, "error": f"missing name {name!r}"}
-                    )
+            if not hasattr(mod, name) and (failure := _name_failure(module, name)):
+                failures.append(failure)
     return checked, failures
+
+
+def _name_failure(module: str, name: str) -> dict[str, str] | None:
+    """Import ``module.name`` for a name the loaded module lacks; ``None`` when it is a submodule that imports.
+
+    Only a submodule that does not exist is a missing name. One that exists but fails to import (``from
+    sglang...dits import minimax_h3`` needs CUDA at import) reports its own error under its own name, so the
+    no-GPU run lists it under ``requires_gpu`` like a module import above.
+    """
+    submodule = f"{module}.{name}"
+    with RuntimeObservation() as symbol_import:
+        importlib.import_module(submodule)
+    if (exc := symbol_import.error) is None:
+        return None
+    if isinstance(exc, ModuleNotFoundError) and exc.name == submodule:
+        return {"module": module, "error": f"missing name {name!r}"}
+    return {"module": submodule, "error": f"{type(exc).__name__}: {exc}"[:500]}
 
 
 NO_GPU_ERROR = "No CUDA GPUs are available"

@@ -18,6 +18,8 @@ from phasyn_components.errors import ComponentError
 from phasyn_components.ids import require_uuid
 from phasyn_server.http import parse_json_bytes
 
+from .studio_backfill import MAX_IMAGE_DIMENSION
+
 
 if TYPE_CHECKING:
     from .state import Controller
@@ -163,11 +165,20 @@ def published_library_media(run: Doc, key: str) -> Doc:
         and meta["sample_rate"] > 0
     ):
         duration = meta["sample_count"] / meta["sample_rate"]
+    width, height = asset.get("width"), asset.get("height")
+    if tag == "media.image.v1" and kind == "image":
+        # The frame reader publishes a direct file. Keep only a complete,
+        # in-contract size pair, just as for image assets.
+        w, h = meta.get("width"), meta.get("height")
+        if all(
+            type(side) is int and 1 <= side <= MAX_IMAGE_DIMENSION for side in (w, h)
+        ):
+            width, height = w, h
     return {
         "kind": kind,
         "file": ref,
-        "width": asset.get("width"),
-        "height": asset.get("height"),
+        "width": width,
+        "height": height,
         "duration_seconds": duration,
         "has_audio": asset.get(
             "has_audio", True if kind == "audio" else False if kind == "image" else None

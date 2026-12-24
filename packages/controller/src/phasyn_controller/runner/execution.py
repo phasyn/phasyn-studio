@@ -10,6 +10,8 @@
   An unanswered cancel marks that step remote_outcome_unknown and the controller stops waiting for it.
 - ``run.json`` is the run's snapshot and result, rewritten atomically after each change. There is no outbox and
   the Controller reconciles persisted attempts by identity before advancing a recovered run.
+- A step of a provider that declares its outputs reusable first asks the step output cache (``output_cache``): a hit
+  succeeds without a call and names the earlier call in ``steps[sid].output_cache``.
 """
 
 from __future__ import annotations
@@ -42,6 +44,9 @@ if TYPE_CHECKING:
 log = logging.getLogger("phasyn_controller.runner")
 
 FINISH_WAIT_S = 15.0
+CACHE_PROBE_EVERY_S = (
+    30.0  # a waiting step asks the output cache again at most this often
+)
 StopReason = Literal["failure", "cancelled", "user"]
 ResourceKey = tuple[str, str]  # (node_id, resource_group)
 Holders = dict[
@@ -195,9 +200,14 @@ class RunExecution:
         ] = {}  # step_id -> RunStepPreview (memory only; dropped on settle)
         self.cancel_tasks: list[asyncio.Task[CancelOutcome]] = []
         self.receipt_waiters: set[str] = set()
+        # a step waiting for its Node/resource_group key asks the output cache meanwhile (no key needed for a hit)
+        self.cache_probes: dict[str, asyncio.Task[None]] = {}
+        self.cache_probed_at: dict[str, float] = {}
         self.waiting_for_node = False
         # step_id -> loop time before which a step that waits for an on_demand load is not dispatched again
         self.retry_at: dict[str, float] = {}
+        # step_id -> (key, loaded identity, provider_id) of a step that missed the output cache: stored on success
+        self.cache_keys: dict[str, tuple[str, str, str]] = {}
         self.restoring = False
         self.stop_reason: StopReason | None = run.get("stop_reason")
         self.stop_step: str | None = run.get("stop_step")
@@ -419,9 +429,8 @@ class RunExecution:
         self.waiting_for_node = False
         now = asyncio.get_running_loop().time()
         for sid in self._ready():
-            if (
-                sid in self.tasks
-            ):  # its task is still giving the key back (on_demand wait)
+            # a task still giving the key back (on_demand wait), or a cache probe about to settle the step
+            if sid in self.tasks or sid in self.cache_probes:
                 continue
             if self.retry_at.get(sid, now) > now:
                 continue
@@ -455,6 +464,7 @@ class RunExecution:
                         node_id=plan.node_id,
                         resource_group=plan.resource_key[1],
                     )
+                self._probe_while_waiting(sid, now)
                 continue
             entry["state"] = "running"
             entry["started_at"] = utc_now()
@@ -467,6 +477,68 @@ class RunExecution:
             held[plan.resource_key] = (self, sid)
             changed = True
         return changed
+
+    def _probe_while_waiting(self, sid: str, now: float) -> None:
+        """Ask the output cache for a step that waits for a busy key, at most once per CACHE_PROBE_EVERY_S.
+
+        A hit settles the step without ever taking the key, so a run whose cached encoder steps sit behind a long
+        call on the same GPU goes on to its next step at once.
+        """
+        if self.stop_reason is not None or sid in self.cache_probes:
+            return
+        if (
+            now - self.cache_probed_at.get(sid, -CACHE_PROBE_EVERY_S)
+            < CACHE_PROBE_EVERY_S
+        ):
+            return
+        self.cache_probed_at[sid] = now
+        self.cache_probes[sid] = asyncio.create_task(
+            self._probe_cache(sid), name=f"run-{self.run_id}-{sid}-cache"
+        )
+
+    async def _probe_cache(self, sid: str) -> None:
+        try:
+            probe = self._cache_probe(sid)
+            if not probe:
+                return
+            key = probe[0]
+            hit, _why = await self.manager.output_cache.lookup(key)
+            entry = self.steps[sid]
+            if (
+                hit is None
+                or self.stop_reason is not None
+                or sid in self.tasks
+                or entry["state"] not in ("waiting", "pending")
+            ):
+                return
+            entry["state"] = "running"
+            entry["started_at"] = utc_now()
+            entry["call_id"] = new_id()
+            entry["output_cache"] = {"hit": True, "key": key, "source": hit["source"]}
+            self.recording.count("controller.output_cache_hits")
+            self.recording.log(
+                "info",
+                f"步驟 {sid} 等待期間命中輸出快取，不必等同一 GPU 的呼叫結束（沒有送出呼叫）",
+                key=key,
+                source_call_id=hit["source"].get("call_id"),
+            )
+            self._settle(
+                sid,
+                StepOutcome(
+                    "succeeded",
+                    outputs=hit["outputs"],
+                    settings=hit["settings"],
+                    sent=False,
+                ),
+            )
+            self.dirty = True
+        except (
+            Exception
+        ):  # a failed probe only means the step waits for its key as before
+            log.exception("run %s 步驟 %s 等待中的快取查詢失敗", self.run_id, sid)
+        finally:
+            self.cache_probes.pop(sid, None)
+            self.wake.set()
 
     async def _step_endpoint(self, sid: str, *, recovering: bool) -> str | None:
         node = self.plans[sid].node_id
@@ -589,9 +661,105 @@ class RunExecution:
         )
 
     async def _start_step(self, sid: str) -> None:
-        """A freshly dispatched step: its on_demand component is loaded first, then the call goes out."""
-        if await self._component_loaded(sid):
-            await self._run_step(sid)
+        """A freshly dispatched step: the output cache first, then its on_demand component is loaded and the call goes out.
+
+        The cache is asked before the load when the component is already loaded (a hit then loads nothing), and once
+        more after an on_demand load (the load reports the identity the key needs).
+        """
+        self.cache_keys.pop(sid, None)
+        probed = await self._reuse_output(sid)
+        if probed is True:
+            return
+        if not await self._component_loaded(sid):
+            return
+        if probed is None and await self._reuse_output(sid) is True:
+            return
+        await self._run_step(sid)
+        await self._store_output(sid)
+
+    def _cache_probe(self, sid: str) -> tuple[str, str, str] | Literal[False] | None:
+        """(key, loaded identity, provider_id) of the step; False = it never uses the cache; None = no key yet."""
+        plan = self.plans[sid]
+        cache = self.manager.output_cache
+        request = self.run["request"]
+        if not cache.enabled or request.get("no_cache") is True:
+            return False
+        if self.ctl.catalog.state(plan.node_id) != "online":
+            return None
+        where = (plan.node_id, plan.component_id)
+        descriptor = self.ctl.catalog.descriptors([where]).get(where)
+        try:
+            inputs = resolve_inputs(plan, request.get("inputs") or {}, self.steps)
+        except ComponentError:
+            return False  # the call path reports the missing input
+        probe = cache.key_for(request, descriptor, self.steps[sid], inputs)
+        if probe is None or descriptor is None:
+            return None
+        return probe[0], probe[1], str(descriptor["provider_id"])
+
+    async def _reuse_output(self, sid: str) -> bool | None:
+        """Settle the step from the output cache.
+
+        True = settled (a hit, or the run stopped meanwhile); False = no reuse, and when it missed with a key the
+        outputs are stored after the call; None = no key now (the component is not loaded or reports no identity).
+        """
+        probe = self._cache_probe(sid)
+        if not probe:
+            return probe
+        key = probe[0]
+        entry = self.steps[sid]
+        hit, why = await self.manager.output_cache.lookup(key)
+        if hit is None:
+            self.cache_keys[sid] = probe
+            entry["output_cache"] = {"hit": False, "key": key}
+            if why is not None:
+                self.recording.log(
+                    "info",
+                    f"步驟 {sid} 的輸出快取項目不可用（{why}），照常呼叫元件",
+                    key=key,
+                )
+            return False
+        if self.stop_reason is not None:
+            self._not_started(sid)
+            return True
+        entry["output_cache"] = {"hit": True, "key": key, "source": hit["source"]}
+        self.recording.count("controller.output_cache_hits")
+        self.recording.log(
+            "info",
+            f"步驟 {sid} 重用快取輸出（沒有送出呼叫）",
+            key=key,
+            source_call_id=hit["source"].get("call_id"),
+        )
+        self._settle(
+            sid,
+            StepOutcome(
+                "succeeded",
+                outputs=hit["outputs"],
+                settings=hit["settings"],
+                sent=False,
+            ),
+        )
+        return True
+
+    async def _store_output(self, sid: str) -> None:
+        """A step that missed the cache with a key and succeeded: keep its outputs under that key."""
+        probe = self.cache_keys.pop(sid, None)
+        entry = self.steps[sid]
+        if probe is None or entry["state"] != "succeeded":
+            return
+        key, identity, provider_id = probe
+        reason = await self.manager.output_cache.store(
+            key,
+            identity,
+            provider_id=provider_id,
+            entry=entry,
+            outputs=entry.get("outputs") or {},
+            settings=entry.get("settings"),
+        )
+        record: dict[str, Any] = {"hit": False, "key": key, "stored": reason is None}
+        if reason is not None:
+            record["skipped_reason"] = reason
+        entry["output_cache"] = record
 
     async def _component_loaded(self, sid: str) -> bool:
         """Load the step's on_demand component first; False = the step waits again, was stopped or failed."""

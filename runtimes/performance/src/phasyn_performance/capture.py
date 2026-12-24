@@ -28,6 +28,11 @@ WEIGHTS = {
         3758596,
         "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
     ),
+    "head": (
+        "anime-head-detect-v1.5-s.onnx",
+        44585396,
+        "875086c29ae64013f5f02ee4d4aa5156bb3c23911ec99bdd169858f9e632117f",
+    ),
 }
 
 

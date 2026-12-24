@@ -56,6 +56,7 @@ from . import (
     telemetry,
 )
 from .config import ControllerConfig
+from .runner import output_cache
 from .state import Controller
 from .static import SpaFallback
 
@@ -167,6 +168,7 @@ def create_app(
         cost_profiles,
         placement,
         storage,
+        output_cache,
     ):
         app.include_router(module.routes(ctl))
     app.include_router(_core_routes(ctl))

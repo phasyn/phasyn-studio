@@ -234,6 +234,37 @@ SOURCES: dict[str, dict[str, tuple[str, str, str]]] = {
             "b62cda911a369ef6bed463bea8d3aad4f96b2ec8e65531b8aeeacf238a400bc9",
         ),
     },
+    # sparse_attention.SparseAttention (and the row spans of attn_rows): the attention core hands the post-RoPE q/k/v of
+    # the whole packed sequence to the bound impl's forward_varlen for dense backends at SP = 1 and out_proj follows;
+    # the loop calls model_forward once per update with its index; both builders pack text | condition blocks
+    # (stream_layout order) | target audio | target video frame-major | padding
+    "sparse_attention": {
+        "minimax_h3.py MiniMaxH3Attention.forward (sparse_attention: q/k/v into the core, out_proj after)": (
+            _DIT,
+            "MiniMaxH3Attention.forward",
+            "cea6bdb2ad9de828c7b6b7fc7218515272db2d76aacf1408a991bde70bb6cb77",
+        ),
+        "minimax_h3.py _minimax_h3_attention_core_impl (sparse_attention: dense forward_varlen of the packed rows)": (
+            _DIT,
+            "_minimax_h3_attention_core_impl",
+            "44440ad73b381b44b9774287bab7f14250f0c79524946d40068fc298b6dfbc78",
+        ),
+        "denoise_loop.py minimax_h3_denoise_loop (sparse_attention: one forward per update)": (
+            f"{_H3_STAGES}.denoise_loop",
+            "minimax_h3_denoise_loop",
+            "086acb5e88d5415d98c89085d6896d4ea54007c0f19bd2d5ffa906168a885248",
+        ),
+        "packed_sequence.py minimax_h3_packed_sequence (attn_rows: fl2va/t2va spans)": (
+            f"{_H3_STAGES}.packed_sequence",
+            "minimax_h3_packed_sequence",
+            "beaf769de147e8655bf124e9552ca0be8aa7ccdc4eccf2721588faf74d270858",
+        ),
+        "packed_sequence.py minimax_h3_packed_sequence_ref2va_blocks (attn_rows: ref2va spans)": (
+            f"{_H3_STAGES}.packed_sequence",
+            "minimax_h3_packed_sequence_ref2va_blocks",
+            "2cf5882e84b0468415b4339e54c08f5cab5152717f10812b06f0cb478a1c553f",
+        ),
+    },
     # stages/vae_fp32_accel.fp32_decode_scope
     "vae_fp32_tile_batch": {
         "AutoencoderKL._run_tile_tasks": (

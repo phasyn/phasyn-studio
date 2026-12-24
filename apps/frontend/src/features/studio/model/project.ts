@@ -216,6 +216,7 @@ export type ProjectAction =
   /** newTakeId：一併複製使用中且可播放的 take（同一個 run 輸出、新的 take_id），複本可直接播放。 */
   | { type: "duplicateShot"; shotId: string; newShotId: string; newTakeId?: string }
   | { type: "updateShot"; shotId: string; patch: ShotPatch }
+  | { type: "clearPrevis"; shotId: string }
   | { type: "removeShot"; shotId: string }
   | { type: "moveShot"; shotId: string; toIndex: number }
   | { type: "reorderShots"; order: string[] }
@@ -333,6 +334,13 @@ export function projectReducer(project: StudioProject, action: ProjectAction): S
       shots.splice(project.shots.findIndex((shot) => shot.shot_id === action.shotId) + 1, 0, copy);
       return { ...project, shots };
     }
+    case "clearPrevis":
+      return mapShot(project, action.shotId, (shot) => {
+        if (!shot.previs) return shot;
+        const next = { ...shot };
+        delete next.previs;
+        return next;
+      });
     case "updateShot":
       return mapShot(project, action.shotId, (shot) => {
         // 沒有實際改變（例如編輯器回呼同樣的值）時不產生新文件，免得觸發自動保存

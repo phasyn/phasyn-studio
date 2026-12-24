@@ -25,6 +25,7 @@ export const ERROR_CODE_KINDS: Readonly<Record<string, ErrorKind>> = {
   ENCODER_CONTRACT_MISMATCH: "internal",
   EXCLUSIVE_GROUP_BUSY: "conflict",
   EXCLUSIVE_GROUP_CONFLICT: "conflict",
+  FACE_KEEP_UNSUITABLE: "client",
   FILE_HASH_MISMATCH: "client",
   FILE_NOT_FOUND: "client",
   FILE_TRUNCATED: "client",

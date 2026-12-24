@@ -1,6 +1,6 @@
 {
   "pipeline_id": "ref2va-local-ref1024",
-  "label": "ref2va（參考圖短邊 1024）：同 ref2va-local，TE 步驟固定 reference_image_short_edge=1024（建議用於短邊 1024 px 以內的參考圖）",
+  "label": "ref2va（參考圖短邊 1024）：同 ref2va-local，TE 步驟固定 reference_image_short_edge=1024（明確選擇；新路由建議用 ref2va-local-ref736）",
   "inputs": [
     {
       "name": "prompt",

@@ -66,6 +66,26 @@ class PluginsConfig:
 
 
 @dataclass(frozen=True)
+class OutputCacheConfig:
+    """Contract ``ControllerOutputCacheConfig``: the step output cache's limits (``max_entries`` = 0 turns it off)."""
+
+    max_entries: int = 256
+    max_bytes: int = 64 * 1024**3
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> OutputCacheConfig:
+        """Fill the contract defaults."""
+        values = {**contracts.defaults_of("ControllerOutputCacheConfig"), **doc}
+        return cls(
+            max_entries=int(values["max_entries"]), max_bytes=int(values["max_bytes"])
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the effective limits."""
+        return {"max_entries": self.max_entries, "max_bytes": self.max_bytes}
+
+
+@dataclass(frozen=True)
 class ControllerConfig:
     """Validated settings for a single Controller process."""
 
@@ -86,6 +106,7 @@ class ControllerConfig:
     )
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
     import_roots: tuple[Path, ...] = ()
+    output_cache: OutputCacheConfig = field(default_factory=OutputCacheConfig)
 
     @classmethod
     def from_dict(cls, doc: Any, *, base_dir: Path | None = None) -> ControllerConfig:
@@ -138,6 +159,7 @@ class ControllerConfig:
             import_roots=tuple(
                 _resolve(str(p), base) for p in data.get("import_roots") or []
             ),
+            output_cache=OutputCacheConfig.from_dict(data.get("output_cache") or {}),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -161,6 +183,7 @@ class ControllerConfig:
                 else {}
             ),
             "plugins": self.plugins.to_dict(),
+            "output_cache": self.output_cache.to_dict(),
             **(
                 {"import_roots": [str(p) for p in self.import_roots]}
                 if self.import_roots
@@ -200,6 +223,7 @@ __all__ = [
     "MAX_ACTIVE_RUNS",
     "ConfigError",
     "ControllerConfig",
+    "OutputCacheConfig",
     "PluginsConfig",
     "load_config",
 ]

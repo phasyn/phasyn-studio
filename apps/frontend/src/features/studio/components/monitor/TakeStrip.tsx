@@ -7,10 +7,12 @@
 // the ends, Enter makes the focused take the active one, B pins it as B (as Alt+click and the card's B control do),
 // Esc unpins B and Space plays or pauses. Its keys never reach the timeline (data-arrow-keys, data-delete-keys).
 // The project's take reviews (scorer results, read every minute) put a chip on each finished take's frame; the chip or
-// R on the focused card opens the review detail, and closing it with Esc gives focus back to the card.
+// R on the focused card opens the review detail, and closing it with Esc gives focus back to the card. A take without
+// reviews of its own shows those of a take with the same file. From the reviews the strip suggests a take (「建議 #3」
+// shows it in A; the card says 「建議」) or, when no reviewed take passes, 「建議再換 seed」 (model/takePick.ts).
 // 修正 (next to 檢查影片) opens the Fix menu for the take in A; the fix runs of the shot follow the takes as small
 // progress cards until their result comes back as a new take (fix/).
-import { ChevronLeft, CircleCheck, ClipboardCheck } from "lucide-react";
+import { ChevronLeft, CircleCheck, ClipboardCheck, Shuffle, ThumbsUp } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { StudioShot, StudioTake } from "@/api/generated/contracts";
 import { useTakeReviews } from "@/api/studioReviews";
@@ -21,14 +23,18 @@ import { t } from "@/i18n";
 import { formatList, joinInline } from "@/i18n/format";
 import { useEditor } from "../../editor/editorContext";
 import { useShotActions } from "../../hooks/useShotActions";
+import { activeTake } from "../../model/project";
 import { findRoute } from "../../model/routes";
 import { takeNumber } from "../../model/takeDownload";
+import { pickTakes, reviewsWithSameFile, sameFileTakes, type SharedSummary } from "../../model/takePick";
 import { summarizeReviews, UNREVIEWED } from "../../model/takeReviews";
 import { hasVariantTakes } from "../../model/variants";
 import { FixButton, FixRunCards, FixRunWatcher } from "../../fix";
+import { CompareGridButton } from "./CompareGrid";
 import { TakeCard } from "./TakeCard";
 import { TakeSignalReview } from "./TakeSignalReview";
 import { ReviewPopover } from "./TakeReview";
+import { percent } from "./reviewWords";
 import { activateBlockedReason, applyBlockedReason, isEnded, isPlayable, TAKE_END_LABELS, takeGroups } from "./monitorTakes";
 
 /** Scrolls the strip (smoothly, only as far as needed) so the card is in view with a small margin. */
@@ -79,8 +85,13 @@ export function TakeStrip({ shot, viewed, pinnedId, comparing }: TakeStripProps)
   const reviewsQuery = useTakeReviews(project.project_id);
   const reviewList = reviewsQuery.data?.reviews;
   const reviews = useMemo(() => (reviewList && reviewList.length > 0 ? summarizeReviews(reviewList) : null), [reviewList]);
+  const sameFile = useMemo(() => sameFileTakes(project, shot), [project, shot]);
+  /** A take's reviews: its own, else a same-file take's; the grey 未檢查 once the project has any. */
+  const summaryOf = (take: StudioTake): SharedSummary | null => (reviews ? (reviewsWithSameFile(reviews, take.take_id, sameFile.get(take.take_id)) ?? UNREVIEWED) : null);
 
   const { usable, others } = takeGroups(shot, archivedRunIds);
+  const pick = reviews ? pickTakes(usable.filter(isPlayable), summaryOf) : null;
+  const suggestedId = pick?.suggestion?.kind === "pick" ? pick.suggestion.take.take_id : null;
   const collapsible = usable.length > 0 && others.length > 0;
   const viewedId = viewed?.take_id ?? null;
   const viewedIsOther = others.some((take) => take.take_id === viewedId);
@@ -225,8 +236,11 @@ export function TakeStrip({ shot, viewed, pinnedId, comparing }: TakeStripProps)
       onClick={(event) => { if (event.altKey) { pin(take); } else { view(take); } }}
       onKeyDown={onCardKey(take)}
       onCompare={() => { pin(take); }}
-      review={reviews ? (reviews.get(take.take_id) ?? UNREVIEWED) : null}
+      review={summaryOf(take)}
       onOpenReview={(anchor) => { openReview(take, anchor); }}
+      same={sameFile.get(take.take_id)}
+      rank={pick && pick.ranked > 1 && pick.ranks.has(take.take_id) ? { rank: pick.ranks.get(take.take_id) ?? 0, count: pick.ranked } : null}
+      suggested={take.take_id === suggestedId}
     />
   );
 
@@ -268,7 +282,38 @@ export function TakeStrip({ shot, viewed, pinnedId, comparing }: TakeStripProps)
           {t("其他 {count}", { count: others.length })}
         </button>
       ) : null}
+      {pick?.suggestion?.kind === "pick" && pick.suggestion.take.take_id !== activeTake(shot)?.take_id ? (
+        <ActionButton
+          size="sm"
+          variant="quiet"
+          icon={<ThumbsUp aria-hidden />}
+          title={t("審查結果最好的 take：遵從度 {score}{checked}。點一下在監看器 A 看它", {
+            score: percent(pick.suggestion.score),
+            checked: pick.suggestion.checked ? t("、殘留已檢查") : t("、殘留還沒檢查"),
+          })}
+          onClick={() => {
+            if (pick.suggestion?.kind !== "pick") return;
+            const take = pick.suggestion.take;
+            view(take);
+            setMessage(t("監看器 A 顯示建議的 take {number}", { number: takeNumber(shot, take) }));
+          }}
+          aria-label={t("建議 #{number}", { number: takeNumber(shot, pick.suggestion.take) })}
+          className="shrink-0 px-2 text-success animate-fade-in"
+        >
+          <span className="machine">{`#${String(takeNumber(shot, pick.suggestion.take))}`}</span>
+        </ActionButton>
+      ) : null}
+      {pick?.suggestion?.kind === "reseed" ? (
+        <span
+          title={t("審查過的 {count} 個 take 都沒有通過（確認有殘留，或遵從度低於 60%）：用「數量」換新的 seed 再生成", { count: pick.suggestion.reviewed })}
+          className="grid size-8 shrink-0 place-items-center rounded-md border border-warning/40 bg-warning/10 text-warning animate-fade-in"
+        >
+          <Shuffle aria-hidden className="size-3.5" />
+          <span className="sr-only">{t("建議再換 seed")}</span>
+        </span>
+      ) : null}
       {viewed ? <TakeSignalReview key={JSON.stringify([project.project_id, shot.shot_id, viewed.take_id, viewed.asset?.file.sha256])} shot={shot} take={viewed} /> : null}
+      <CompareGridButton shot={shot} />
       <FixButton shot={shot} take={viewed} />
       {variants ? (
         <ActionButton
@@ -297,7 +342,7 @@ export function TakeStrip({ shot, viewed, pinnedId, comparing }: TakeStripProps)
         open={reviewOpen && reviewTake !== null}
         anchor={reviewTarget?.anchor ?? null}
         title={reviewTake ? t("take {number}", { number: takeNumber(shot, reviewTake) }) : ""}
-        summary={reviewTake && reviews ? (reviews.get(reviewTake.take_id) ?? UNREVIEWED) : null}
+        summary={reviewTake ? summaryOf(reviewTake) : null}
         onClose={closeReview}
       />
       <span role="status" className="sr-only">

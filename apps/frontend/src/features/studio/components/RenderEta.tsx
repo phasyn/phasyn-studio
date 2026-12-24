@@ -6,14 +6,14 @@ import type { StudioShot } from "@/api/generated/contracts";
 import { cn } from "@/lib/cn";
 import { useRenderEta } from "../hooks/useRenderEta";
 import type { PlanEtaState } from "../hooks/usePlanEta";
-import { ETA_RISK_DETAIL, ETA_RISK_LABEL, missingEtaDetail, missingEtaText, planEtaText } from "../model/eta";
+import { BORROWED_DETAIL, ETA_RISK_DETAIL, ETA_RISK_LABEL, missingEtaDetail, missingEtaText, planEtaText } from "../model/eta";
 import { t } from "@/i18n";
 
 /** The estimate line of a plan (text, why there is none, memory risk). */
 export function EtaLine({ state, className }: { state: PlanEtaState; className?: string }) {
   const { pending, eta, risks, missing } = state;
   const text = eta ? planEtaText(eta) : pending || !missing ? t("估算中…") : missingEtaText(missing);
-  const detail = !eta && missing ? missingEtaDetail(missing) : undefined;
+  const detail = eta?.borrowed === true ? BORROWED_DETAIL() : !eta && missing ? missingEtaDetail(missing) : undefined;
   return (
     <div className={cn("grid gap-0.5 text-caption", className)}>
       <p className={cn("flex min-w-0 items-start gap-1.5", eta ? "text-fg-secondary" : "text-fg-tertiary")} title={detail}>

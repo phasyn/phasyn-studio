@@ -23,6 +23,7 @@ COUNTERS = (
     "controller.invoke_posts",
     "controller.cancel_posts",
     "controller.cancel_unanswered",
+    "controller.output_cache_hits",
 )
 STEP_STATES = ("succeeded", "failed", "cancelled", "skipped", "interrupted")
 

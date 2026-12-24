@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -190,6 +190,129 @@ def shot_problem(shot: Shot, rules: WindowRules) -> str | None:
     if shot.flashes > rules.max_flashes:
         return "flashes"
     return None
+
+
+REFERENCE_MIN_SHOT_S = 0.5
+
+
+def reference_shots(
+    shots: Sequence[Shot],
+    index: int,
+    rules: WindowRules,
+    *,
+    min_gap: int = 1,
+    accept: Callable[[Shot], bool] | None = None,
+) -> list[Shot]:
+    """The other shots a clip's two reference stills come from: the nearest usable one before and after its own.
+
+    Never the clip's own shot: a still of the target shot nearly contains the answer, and a model trained with it
+    learns to copy the reference instead of the motion (then smears and ghosts when the reference is a character
+    sheet or another scene). Usable: at least ``REFERENCE_MIN_SHOT_S`` long, within the luma range, few flashes, at
+    least ``min_gap`` shots away and, when ``accept`` is given, accepted by it (for example a different scene).
+    One side missing: the two nearest on the other side; one usable shot in all: it serves both stills; none:
+    an empty list (the clip has no reference and is not used).
+    """
+    before, after = _sides(shots, index, rules, min_gap)
+    if accept is not None:
+        # nearest first, so a side's choice only looks as far as it has to
+        before = _first_accepted(before, accept, 2)
+        after = _first_accepted(after, accept, 2)
+    return pick_pair(before, after)
+
+
+def candidate_shots(
+    shots: Sequence[Shot],
+    index: int,
+    rules: WindowRules,
+    *,
+    min_gap: int,
+    per_side: int,
+) -> tuple[list[Shot], list[Shot]]:
+    """The usable shots before and after a clip's own (as in :func:`reference_shots`), nearest first, ``per_side`` each.
+
+    The candidates a later step chooses from (for example the shots that show a whole character); no scene rule.
+    """
+    before, after = _sides(shots, index, rules, min_gap)
+    return before[:per_side], after[:per_side]
+
+
+def pick_pair[T](before: Sequence[T], after: Sequence[T]) -> list[T]:
+    """Two references from the accepted shots of each side, nearest first: one per side, else two of one side.
+
+    One accepted shot in all serves both; none gives an empty list.
+    """
+    if before and after:
+        return [before[0], after[0]]
+    side = before or after
+    if not side:
+        return []
+    return [side[0], side[1] if len(side) > 1 else side[0]]
+
+
+def _sides(
+    shots: Sequence[Shot], index: int, rules: WindowRules, min_gap: int
+) -> tuple[list[Shot], list[Shot]]:
+    usable = [
+        s
+        for s in shots
+        if abs(s.index - index) >= max(1, min_gap)
+        and s.seconds >= REFERENCE_MIN_SHOT_S
+        and rules.luma_range[0] <= s.luma <= rules.luma_range[1]
+        and s.flashes <= rules.max_flashes
+    ]
+    before = sorted(
+        (s for s in usable if s.index < index), key=lambda s: index - s.index
+    )
+    after = sorted(
+        (s for s in usable if s.index > index), key=lambda s: s.index - index
+    )
+    return before, after
+
+
+def _first_accepted(
+    shots: Sequence[Shot], accept: Callable[[Shot], bool], count: int
+) -> list[Shot]:
+    out: list[Shot] = []
+    for shot in shots:
+        if accept(shot):
+            out.append(shot)
+            if len(out) == count:
+                break
+    return out
+
+
+HIST_W, HIST_H = 160, 92
+
+
+def colour_hist(frame: np.ndarray) -> np.ndarray:
+    """A frame's normalised HSV colour histogram (8 hue x 4 saturation x 4 value bins) on a 160x92 thumbnail."""
+    h, w = frame.shape[:2]
+    ys = np.linspace(0, h - 1, HIST_H).astype(np.int64)
+    xs = np.linspace(0, w - 1, HIST_W).astype(np.int64)
+    rgb = frame[ys][:, xs, :3].astype(np.float32) / 255.0
+    mx, mn = rgb.max(axis=2), rgb.min(axis=2)
+    delta = mx - mn
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    safe = np.where(delta > 0, delta, 1.0)
+    hue = np.where(
+        mx == r,
+        ((g - b) / safe) % 6,
+        np.where(mx == g, (b - r) / safe + 2, (r - g) / safe + 4),
+    )
+    hue = np.where(delta > 0, hue / 6.0, 0.0)
+    sat = np.where(mx > 0, delta / np.where(mx > 0, mx, 1.0), 0.0)
+    idx = (
+        np.minimum((hue * 8).astype(np.int64), 7) * 16
+        + np.minimum((sat * 4).astype(np.int64), 3) * 4
+        + np.minimum((mx * 4).astype(np.int64), 3)
+    )
+    counts = np.bincount(idx.ravel(), minlength=128).astype(np.float64)
+    return counts / counts.sum()
+
+
+def scene_overlap(a: np.ndarray, b: np.ndarray) -> float:
+    """Histogram intersection of two :func:`colour_hist` results: 1.0 = the same colour make-up, 0 = disjoint."""
+    return float(np.minimum(a, b).sum())
 
 
 def pick_windows(shots: Sequence[Shot], rules: WindowRules) -> list[tuple[Shot, float]]:
@@ -425,12 +548,17 @@ def _components(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
 __all__ = [
     "Shot",
     "WindowRules",
+    "candidate_shots",
     "clip_stats",
+    "colour_hist",
     "dhash",
     "fill_regions",
     "frame_diffs",
     "grey",
+    "pick_pair",
     "pick_windows",
+    "reference_shots",
+    "scene_overlap",
     "shot_problem",
     "shot_stats",
     "static_overlays",

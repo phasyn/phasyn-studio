@@ -61,7 +61,7 @@ import { ADJUSTMENT_TRANSITION, isAdjustment } from "../adjustment";
 import type { Editor } from "../editorContext";
 import { clipEnabled, clipEnd, sourceFrameAtTimeline, trackClips } from "../model";
 import { requestClipFix } from "../../fix/fixStore";
-import { restoreTakeProblem } from "../restoreTake";
+import { restoreTakeProblem, takeRun } from "../restoreTake";
 import { cutOf } from "../transitionCut";
 
 const mod = (key: string) => `${modifierLabel("Mod", detectApplePlatform())}+${key}`;
@@ -169,7 +169,11 @@ function restoreTakeItems(editor: Editor, clip: TimelineClip, locked: string | n
       icon: RotateCcw,
       separatorBefore,
       disabledReason: locked ?? restoreTakeProblem(editor.timeline, clip.clip_id, inFrame),
-      onSelect: () => void editor.command({ type: "restoreTake", clipId: clip.clip_id, inFrame }),
+      // The restored clip keeps the first piece's id: select it so the span can be adjusted at once
+      onSelect: () => {
+        const first = takeRun(editor.timeline, clip.clip_id)[0]?.clip_id ?? clip.clip_id;
+        if (editor.command({ type: "restoreTake", clipId: clip.clip_id, inFrame })) editor.setSelected([first]);
+      },
     },
   ];
 }

@@ -5,9 +5,11 @@
 // differs from the active take (details in the tooltip). The active take's frame has the cyan outline, the take shown
 // in A the selected look, and the B control pins the take as B. Once the project has take reviews, the frame carries
 // the review chip (TakeReview.tsx): the residue light and the adherence score, with the failed items in the tooltip.
-// A take made by the 修正 menu carries 「修正自 take N · 工具」 instead of its time (fix/tools.ts).
+// A take made by the 修正 menu carries 「修正自 take N · 工具」 instead of its time (fix/tools.ts). A take whose file is
+// another take's (a duplicated shot) says 「同檔 #2」 and shows that take's reviews when it has none of its own; the
+// shot's suggested take (model/takePick.ts) carries 「建議」 and every ranked take its place in the tooltip.
 // The strip owns selection, focus and keys.
-import { Film, LoaderCircle, Star } from "lucide-react";
+import { Film, LoaderCircle, Star, ThumbsUp } from "lucide-react";
 import { useMemo, type KeyboardEvent, type MouseEvent } from "react";
 import type { StudioShot, StudioTake } from "@/api/generated/contracts";
 import { CircularProgress } from "@/components/common/CircularProgress";
@@ -25,7 +27,7 @@ import { activeTake } from "../../model/project";
 import { routeDisplayLabel, routeName } from "../../model/routes";
 import { takeDifferences, type TakeDifference } from "../../model/takeDiff";
 import { takeNumber } from "../../model/takeDownload";
-import type { TakeReviewSummary } from "../../model/takeReviews";
+import type { SameFileTake, SharedSummary } from "../../model/takePick";
 import type { VariantBadge } from "../../model/variants";
 import { useRenderActivity } from "../../renderActivityContext";
 import { useStudio } from "../../studioContext";
@@ -62,7 +64,13 @@ export interface TakeCardProps {
   /** The B control: pin this take as B, or unpin it. */
   onCompare: () => void;
   /** Its reviews; null when the project has none (no chip). */
-  review: TakeReviewSummary | null;
+  review: SharedSummary | null;
+  /** Other takes of the project with the same file (「同檔 #2」); absent when none. */
+  same?: readonly SameFileTake[] | undefined;
+  /** Its place in the shot's pick order; null when it is not ranked. */
+  rank: { rank: number; count: number } | null;
+  /** The shot's suggestion: 「建議」. */
+  suggested: boolean;
   /** The review chip was clicked: open the detail next to it. */
   onOpenReview: (anchor: HTMLElement) => void;
 }
@@ -93,22 +101,40 @@ function CardPicture({ take, active, fraction }: { take: StudioTake; active: boo
   );
 }
 
-/** Under the number: 「使用中」, the render's stage, or what differs from the active take. */
-function CardNote({ take, active, stage, differences }: { take: StudioTake; active: boolean; stage: string | null; differences: readonly TakeDifference[] }) {
+/** 「同檔 #2」「同檔 鏡頭 3 #2」: the first other take with the same file. */
+function sameFileTag(same: readonly SameFileTake[] | undefined): string | null {
+  const first = same?.[0];
+  if (!first) return null;
+  return first.sameShot ? t("同檔 #{number}", { number: first.number }) : t("同檔 {shot} #{number}", { shot: first.shotTitle, number: first.number });
+}
+
+/** Tooltip lines: every other take with the same file, and where shared reviews come from. */
+function sameFileLines(same: readonly SameFileTake[] | undefined, sharedFrom: SameFileTake | undefined): string[] {
+  const lines = (same ?? []).map((peer) => (peer.sameShot ? t("與 take {number} 是同一個檔案", { number: peer.number }) : t("與「{shot}」的 take {number} 是同一個檔案", { shot: peer.shotTitle, number: peer.number })));
+  if (sharedFrom) lines.push(t("審查結果沿用同檔的 take {number}（依檔案 sha256）", { number: sharedFrom.number }));
+  return lines;
+}
+
+/** Under the number: 「使用中」, the render's stage, or what differs from the active take; a same-file tag first. */
+function CardNote({ take, active, stage, differences, same }: { take: StudioTake; active: boolean; stage: string | null; differences: readonly TakeDifference[]; same: string | null }) {
   const fade = useChangeFade<HTMLSpanElement>(active);
   if (take.state === "rendering") return <span className="truncate text-info">{stage ?? t("渲染中")}</span>;
+  const sameTag = same !== null ? <span className="min-w-0 shrink truncate rounded-sm bg-entity/15 px-1 text-[11px] leading-4 text-fg-secondary">{same}</span> : null;
   if (active) {
     return (
       <span ref={fade} className="inline-flex min-w-0 items-center gap-1 text-brand-cyan">
         <Star aria-hidden className="size-3 shrink-0 fill-current" />
-        <span className="truncate">{t("使用中")}</span>
+        <span className="shrink-0 truncate">{t("使用中")}</span>
+        {sameTag}
       </span>
     );
   }
-  const rest = differences.length - VISIBLE_TAGS;
+  const shown = same !== null ? VISIBLE_TAGS - 1 : VISIBLE_TAGS;
+  const rest = differences.length - shown;
   return (
     <span className="flex min-w-0 items-center gap-1 overflow-hidden">
-      {differences.slice(0, VISIBLE_TAGS).map((item) => (
+      {sameTag}
+      {differences.slice(0, shown).map((item) => (
         <span key={item.key} className="shrink-0 rounded-sm bg-overlay px-1 text-[11px] leading-4 text-fg-secondary">
           {item.label}
         </span>
@@ -148,7 +174,7 @@ function CompareControl({ compared, onCompare }: { compared: boolean; onCompare:
   );
 }
 
-export function TakeCard({ shot, take, index, viewed, compared, archived, comparing, focusable, now, onClick, onKeyDown, onCompare, review, onOpenReview }: TakeCardProps) {
+export function TakeCard({ shot, take, index, viewed, compared, archived, comparing, focusable, now, onClick, onKeyDown, onCompare, review, onOpenReview, same, rank, suggested }: TakeCardProps) {
   const { project, engine } = useStudio();
   const activity = useRenderActivity();
   const rendering = take.state === "rendering";
@@ -169,16 +195,19 @@ export function TakeCard({ shot, take, index, viewed, compared, archived, compar
   const playable = isPlayable(take);
   const reviewed = review && playable ? reviewWords(review) : null;
   const shortcuts = [playable ? "Enter B" : null, reviewed ? "R" : null].filter(Boolean).join(" ");
+  const sameTag = sameFileTag(same);
+  const pickLine = rank ? t("挑選排名 {rank}／{count}", { rank: rank.rank, count: rank.count }) : null;
+  const pickLabel = suggested ? t("建議選這個 take") : null;
   return (
     <div
       ref={reveal(index)}
       role="option"
       aria-selected={viewed}
-      aria-label={joinInline([fixed?.label, words.label, reviewed?.label].filter((part): part is string => part !== undefined))}
+      aria-label={joinInline([fixed?.label, words.label, pickLabel, sameTag, reviewed?.label].filter((part): part is string => part != null))}
       aria-keyshortcuts={shortcuts || undefined}
       data-take-card={take.take_id}
       tabIndex={focusable ? 0 : -1}
-      title={[fixed?.label, words.tooltip, reviewed ? `\n${reviewed.lines.join("\n")}` : null].filter((line) => line != null && line !== "").join("\n")}
+      title={[fixed?.label, words.tooltip, ...sameFileLines(same, review?.sharedFrom), pickLabel, pickLine, reviewed ? `\n${reviewed.lines.join("\n")}` : null].filter((line) => line != null && line !== "").join("\n")}
       onClick={onClick}
       onKeyDown={onKeyDown}
       className={cn(
@@ -197,11 +226,17 @@ export function TakeCard({ shot, take, index, viewed, compared, archived, compar
       <span className="grid min-w-0 flex-1 gap-0.5 text-caption leading-4">
         <span className="flex min-w-0 items-baseline gap-1.5">
           <span className="machine shrink-0 font-semibold text-fg">{`#${String(takeNumber(shot, take))}`}</span>
+          {suggested ? (
+            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-success/15 px-1 text-[11px] leading-4 text-success animate-pop-in">
+              <ThumbsUp aria-hidden className="size-2.5" />
+              {t("建議")}
+            </span>
+          ) : null}
           {variant ? <VariantTag badge={variant} />
             : fixed ? <span className="min-w-0 truncate rounded-sm bg-brand-soft px-1 text-[11px] leading-4 text-fg-secondary">{fixed.label}</span>
             : (relative != null && relative !== "") ? <span className="truncate text-fg-tertiary">{relative}</span> : null}
         </span>
-        <CardNote take={take} active={active} stage={stage} differences={differences ?? []} />
+        <CardNote take={take} active={active} stage={stage} differences={differences ?? []} same={sameTag} />
       </span>
     </div>
   );

@@ -24,7 +24,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import doctor, install, records, service
+from . import doctor, install, records, service, sources
 from .common import EXIT_FAILED, EXIT_OK, config_path, print_json
 
 
@@ -89,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_node)
 
     records.add_parser(sub)
+    sources.add_parser(sub)
 
     svc = sub.add_parser("service", help="systemd user service（安裝與啟用由使用者明確執行）")
     svc.add_argument("service_cmd", choices=["install", "status", "uninstall"])

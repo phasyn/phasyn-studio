@@ -68,6 +68,7 @@ RUNTIME_GPU_MODULES = frozenset(
         "adaln_sidecar",
         "attention_runtime",
         "attention_probe",
+        "attn_hooks",
         "denoise_cache",
         "regional_compile",
         "regional_compile_cache",
@@ -88,12 +89,15 @@ RUNTIME_GPU_MODULES = frozenset(
         "quantized_cache",
         "ref_kv_cache",
         "sglang_env",
+        "sparse_attention",
+        "fast_attention",
         "stages.decode_audio",
         "stages.decode_video",
         "stages.denoise_av",
         "stages.encode_conditioning",
         "stages.encode_references",
         "stages.layout",
+        "stages.motion_guide",
         "stages.prepare_media",
         "stages.presentation",
         "stages.tensor_io",
@@ -110,15 +114,21 @@ RUNTIME_GPU_MODULES = frozenset(
     }
 )
 # component-layer modules that sit at the GPU boundary
-TOP_GPU_MODULES = frozenset({"host", "instrument", "lora_train", "providers"})
+TOP_GPU_MODULES = frozenset(
+    {"host", "instrument", "lora_target", "lora_train", "providers"}
+)
 # component-layer -> recipe.runtime edges besides host.py: pure helpers of the reference bundle format
 TOP_TO_RUNTIME = {
     "providers": {
+        "phasyn_h3.recipe.runtime.PROVIDER_VERSION",  # recipe identity constant
         "phasyn_h3.recipe.runtime.stages.encode_references",  # scoped_sources (pure)
         "phasyn_h3.recipe.runtime.denoise_cache_rules",  # per-request checks
         "phasyn_h3.recipe.runtime.regional_compile_rules",  # per-request checks
         "phasyn_h3.recipe.runtime.nag_rules",  # NAG request rules (pure)
-        "phasyn_h3.recipe.runtime.errors",  # their error types
+        "phasyn_h3.recipe.runtime.errors",  # request error types
+    },
+    "attention_plan": {
+        "phasyn_h3.recipe.runtime.nag_rules",  # supported attention providers
     },
     "lora_train": {  # the LoRA trainer's provider drives its own runtime modules
         "phasyn_h3.recipe.runtime.training",
@@ -128,6 +138,11 @@ TOP_TO_RUNTIME = {
         "phasyn_h3.recipe.runtime.training.samples",
         "phasyn_h3.recipe.runtime.training.target",
         "phasyn_h3.recipe.runtime.training.thermal",
+    },
+    "lora_target": {  # the target encoder's provider uses the trainer's target module
+        "phasyn_h3.recipe.runtime.training",
+        "phasyn_h3.recipe.runtime.training.model",
+        "phasyn_h3.recipe.runtime.training.target",
     },
     "references": {
         "phasyn_h3.recipe.runtime.bundles",
@@ -141,6 +156,20 @@ STDLIB = frozenset(sys.stdlib_module_names) | {"__future__"}
 def _module_name(path: Path) -> str:
     parts = list(path.relative_to(SRC).with_suffix("").parts)
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def _from_targets(node: ast.ImportFrom, package: str) -> list[str]:
+    """Resolve relative imports and check each direct runtime member separately."""
+    target = node.module or ""
+    if node.level:
+        parts = package.split(".")
+        base = ".".join(parts[: len(parts) - node.level + 1])
+        if not target:
+            return [f"{base}.{alias.name}" for alias in node.names]
+        target = f"{base}.{target}"
+    if target == "phasyn_h3.recipe.runtime":
+        return [f"{target}.{alias.name}" for alias in node.names]
+    return [target]
 
 
 def _imports(path: Path) -> list[tuple[str, bool]]:
@@ -163,16 +192,7 @@ def _imports(path: Path) -> list[tuple[str, bool]]:
         if isinstance(node, ast.Import):
             found += [(alias.name, lazy) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                base = package.split(".")[: len(package.split(".")) - (node.level - 1)]
-                if node.module is None:
-                    found += [
-                        (".".join([*base, alias.name]), lazy) for alias in node.names
-                    ]
-                    continue
-                found.append((".".join([*base, node.module]), lazy))
-            else:
-                found.append((str(node.module), lazy))
+            found.extend((target, lazy) for target in _from_targets(node, package))
     return found
 
 
@@ -202,10 +222,7 @@ def _check_internal(layer: str, short: str, target: str, where: str) -> list[str
         layer == "top"
         and to == "runtime"
         and short != "host"
-        and not any(
-            target == t or target.startswith(t + ".")
-            for t in TOP_TO_RUNTIME.get(short, ())
-        )
+        and target not in TOP_TO_RUNTIME.get(short, ())
     ):
         problems.append(f"R4 {where}")
     return problems
@@ -277,6 +294,14 @@ def test_the_checker_catches_gpu_imports_and_new_edges() -> None:
     assert _check(
         "phasyn_h3.config", [("phasyn_h3.recipe.runtime.provider", True)]
     )  # only through host.py
+    assert _check("phasyn_h3.attention_plan", [("torch", True)])
+    assert _check(
+        "phasyn_h3.attention_plan",
+        [("phasyn_h3.recipe.runtime.sparse_attention", False)],
+    )
+    assert _check(
+        "phasyn_h3.providers", [("phasyn_h3.recipe.runtime.sparse_attention", False)]
+    )
     assert _check("phasyn_h3.recipe.abi.stage", [("phasyn_components.recorder", False)])
     assert _check("phasyn_h3.host", [("phasyn_h3.recipe.runtime.provider", True)]) == []
 

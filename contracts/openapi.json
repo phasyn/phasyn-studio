@@ -8081,6 +8081,81 @@
           }
         }
       }
+    },
+    "/api/output-cache": {
+      "get": {
+        "operationId": "get_api_output_cache",
+        "tags": [
+          "controller",
+          "extension"
+        ],
+        "summary": "步驟輸出快取的上限、用量與項目（x-phasyn-extension）",
+        "x-phasyn-extension": true,
+        "responses": {
+          "200": {
+            "description": "快取報告",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutputCacheReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_output_cache",
+        "tags": [
+          "controller",
+          "extension"
+        ],
+        "summary": "清空步驟輸出快取，或只移出 key 指定的一項（不刪檔；x-phasyn-extension）",
+        "x-phasyn-extension": true,
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "移出的項目數",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutputCacheClearResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9209,6 +9284,18 @@
             "type": "boolean",
             "default": false,
             "description": "The owner declares that replacing a verified stopped attempt is safe for this component. Absent means no replacement."
+          },
+          "loaded_identity": {
+            "description": "x-phasyn-extension：載入中元件決定數值的身分（effective load 去掉 model_path 與裝置位置、path-free model_identity、runtime_identity 的 SHA-256；phasyn_components.output_cache.loaded_identity）；沒有載入或元件沒有回報 model_identity＝null。主控的步驟輸出快取以它為鍵的一部分。",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -9619,6 +9706,18 @@
             "type": "boolean",
             "default": false,
             "description": "The owner declares that replacing a verified stopped attempt is safe for this component. Absent means no replacement."
+          },
+          "loaded_identity": {
+            "description": "x-phasyn-extension：載入中元件決定數值的身分（effective load 去掉 model_path 與裝置位置、path-free model_identity、runtime_identity 的 SHA-256；phasyn_components.output_cache.loaded_identity）；沒有載入或元件沒有回報 model_identity＝null。主控的步驟輸出快取以它為鍵的一部分。",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -9962,6 +10061,11 @@
           },
           "placement": {
             "$ref": "#/components/schemas/PlacementGuard"
+          },
+          "no_cache": {
+            "type": "boolean",
+            "default": false,
+            "description": "x-phasyn-extension: true = every step of this run calls its component; no step reuses or stores a cached output."
           }
         },
         "required": [
@@ -10391,6 +10495,9 @@
           },
           "component_load": {
             "$ref": "#/components/schemas/RunStepComponentLoad"
+          },
+          "output_cache": {
+            "$ref": "#/components/schemas/RunStepOutputCache"
           }
         },
         "additionalProperties": true
@@ -10609,6 +10716,11 @@
             "type": "boolean",
             "default": false,
             "description": "x-phasyn-extension：只對 start／restart 有意義。目標元件有 exclusive_group，且同 Node 同群組的其他成員都已載入但閒置時，true＝Node 先依序停止它們（同一把鎖內、記錄在事件裡）再載入目標；false（預設）＝回 409 EXCLUSIVE_GROUP_CONFLICT。成員正在 loading 或有進行中的呼叫時一律回 409 EXCLUSIVE_GROUP_BUSY；停止失敗就回錯誤、不載入。"
+          },
+          "keep_resident": {
+            "type": "boolean",
+            "default": false,
+            "description": "x-phasyn-extension：只和 replace_exclusive=true 一起有意義。true＝只替換 load_policy 為 on_demand 的閒置成員；群組裡有常駐（resident）成員載入時回 409 EXCLUSIVE_GROUP_CONFLICT、什麼都不停（主控自動按需載入時用，避免依過時的目錄狀態停掉常駐元件）；false（預設）＝照 replace_exclusive 的規則，使用者明確要求時可以替換常駐成員。"
           }
         },
         "required": [
@@ -12602,7 +12714,7 @@
           "max_active_runs": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 4
+            "maximum": 16
           },
           "node_stale_seconds": {
             "type": "integer",
@@ -12651,6 +12763,9 @@
               "maxLength": 4096
             },
             "description": "x-phasyn-extension：Controller 本機上可以挑選影片匯入的資料夾（LoRA 訓練的「從伺服器選擇」）；沒有設定＝不開放"
+          },
+          "output_cache": {
+            "$ref": "#/components/schemas/ControllerOutputCacheConfig"
           }
         },
         "required": [
@@ -13780,7 +13895,7 @@
           "max_active_runs": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 4
+            "maximum": 16
           },
           "node_stale_seconds": {
             "type": "integer",
@@ -26196,6 +26311,27 @@
           "scale"
         ]
       },
+      "StudioPrevisDrawing": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "frame": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99999
+          },
+          "item_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+          }
+        },
+        "required": [
+          "frame",
+          "item_id"
+        ]
+      },
       "StudioPrevisLayer": {
         "type": "object",
         "additionalProperties": false,
@@ -26244,6 +26380,14 @@
             "minItems": 1,
             "maxItems": 24
           },
+          "drawings": {
+            "description": "Image layers start with item_id at frame zero. Each subsequent drawing holds until the next change, independently of the pose and camera.",
+            "type": "array",
+            "maxItems": 55,
+            "items": {
+              "$ref": "#/components/schemas/StudioPrevisDrawing"
+            }
+          },
           "z_m": {
             "type": "number",
             "minimum": -4,
@@ -26264,6 +26408,142 @@
           "kind",
           "item_id",
           "color",
+          "keys"
+        ]
+      },
+      "StudioPrevisActor": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      },
+      "StudioPrevisMark": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+          },
+          "x": {
+            "type": "number",
+            "minimum": -12,
+            "maximum": 12
+          },
+          "z": {
+            "type": "number",
+            "minimum": -8,
+            "maximum": 8
+          },
+          "facing_deg": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          },
+          "screen": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "x": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "y": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              }
+            },
+            "required": [
+              "x",
+              "y"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "x",
+          "z",
+          "facing_deg"
+        ]
+      },
+      "StudioPrevisBlockingKey": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "frame": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 99999
+          },
+          "view_deg": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          },
+          "marks": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/StudioPrevisMark"
+            }
+          }
+        },
+        "required": [
+          "frame",
+          "view_deg",
+          "marks"
+        ]
+      },
+      "StudioPrevisBlocking": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "stage_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+          },
+          "actors": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/StudioPrevisActor"
+            }
+          },
+          "keys": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 56,
+            "items": {
+              "$ref": "#/components/schemas/StudioPrevisBlockingKey"
+            }
+          }
+        },
+        "required": [
+          "stage_id",
+          "actors",
           "keys"
         ]
       },
@@ -26308,6 +26588,10 @@
             "items": {
               "$ref": "#/components/schemas/StudioPrevisCamera3D"
             }
+          },
+          "blocking": {
+            "$ref": "#/components/schemas/StudioPrevisBlocking",
+            "description": "Independent ground positions in metres. Zero view is from +Z, zero facing points along +X. Screen observations are exact-frame percentages and never painted into the source."
           }
         },
         "required": [
@@ -30813,6 +31097,42 @@
         ],
         "additionalProperties": false
       },
+      "LoraTrainingPair": {
+        "type": "object",
+        "description": "x-phasyn-extension：一組偏好配對：同一個 prompt 與參考圖、不同 seed 的兩支 render，preferred 比 rejected 好",
+        "properties": {
+          "label": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "references": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "$ref": "#/components/schemas/FileRef"
+            }
+          },
+          "preferred": {
+            "$ref": "#/components/schemas/FileRef"
+          },
+          "rejected": {
+            "$ref": "#/components/schemas/FileRef"
+          }
+        },
+        "required": [
+          "prompt",
+          "references",
+          "preferred",
+          "rejected"
+        ],
+        "additionalProperties": false
+      },
       "LoraTrainingRoute": {
         "type": "object",
         "description": "x-phasyn-extension：比較路線：一個已存的元件組合（含一個 H3 DiT 步驟）；各強度只換掉那個 DiT",
@@ -31017,13 +31337,87 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 10
+          },
+          "review_batch_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "description": "x-phasyn-extension：自動反推一次送幾張縮圖表（預設 8；1＝逐張。不同批次大小的 caption 措辭不同，跨工作比較時要固定）"
+          },
+          "reuse_selection_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "x-phasyn-extension：重用另一個訓練工作的選片（訓練與留出片段、caption、評估題目都相同；這次只改切割帶來的遮罩），用在只改一個處理的重跑比較；來源與切割設定必須相同"
+          },
+          "objective": {
+            "enum": [
+              "flow",
+              "flow_dpo"
+            ],
+            "description": "flow：一般訓練（片段的速度回歸）；flow_dpo：偏好配對（Flow-DPO，常數 beta），由 pairs 決定"
+          },
+          "dpo_beta": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 100000
+          },
+          "pair_windows": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          "reference_min_gap": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "參考圖至少離片段自己的鏡頭幾個鏡頭（省略＝1，最近的其他鏡頭）"
+          },
+          "reference_max_scene_overlap": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "參考圖與片段中間格的色彩直方圖重疊上限（0–1；省略＝不限，可同場景）"
+          },
+          "reference_cutout_candidates": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "參考圖改用角色去背白底（ISNet，media.lora_cutout）：每側檢查最近幾個鏡頭（離片段至少 reference_min_gap 個鏡頭、不限場景）；都沒有完整角色時用原規則的參考圖。省略＝關閉"
           }
         },
         "additionalProperties": false
       },
       "LoraTrainingRequest": {
         "type": "object",
-        "description": "x-phasyn-extension：建立 LoRA 訓練工作：影片、訓練方向與選用設定",
+        "description": "x-phasyn-extension：建立 LoRA 訓練工作：影片（或偏好配對）、訓練方向與選用設定；sources 與 pairs 二選一",
         "properties": {
           "name": {
             "type": "string",
@@ -31042,13 +31436,20 @@
               "$ref": "#/components/schemas/LoraTrainingSource"
             }
           },
+          "pairs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2000,
+            "items": {
+              "$ref": "#/components/schemas/LoraTrainingPair"
+            }
+          },
           "options": {
             "$ref": "#/components/schemas/LoraTrainingOptions"
           }
         },
         "required": [
-          "direction",
-          "sources"
+          "direction"
         ],
         "additionalProperties": false
       },
@@ -31061,7 +31462,9 @@
               "cancel",
               "resume",
               "stop_training",
-              "decide"
+              "decide",
+              "hold_training",
+              "release_training"
             ]
           },
           "choice": {
@@ -31383,6 +31786,19 @@
               "type": "object",
               "additionalProperties": true
             }
+          },
+          "kind": {
+            "enum": [
+              "preference"
+            ],
+            "description": "偏好訓練工作（沒有這個欄位＝一般訓練）"
+          },
+          "pairs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
           }
         },
         "required": [
@@ -31497,6 +31913,234 @@
             }
           }
         },
+        "additionalProperties": false
+      },
+      "RunStepOutputCache": {
+        "description": "x-phasyn-extension：步驟輸出快取。hit=true：沒有送出呼叫，outputs 是先前同鍵呼叫的同一批 FileRef；hit=false：呼叫照常送出，成功後以 key 存入快取（stored）。",
+        "x-phasyn-extension": true,
+        "type": "object",
+        "properties": {
+          "hit": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "stored": {
+            "type": "boolean",
+            "description": "hit=false：這次的輸出已存入快取"
+          },
+          "skipped_reason": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "hit=false 且沒有存入時的原因（例如呼叫回報的載入身分與鍵不同）"
+          },
+          "source": {
+            "type": "object",
+            "description": "hit=true：產生這批輸出的呼叫",
+            "properties": {
+              "call_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recording_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "node_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "component_id": {
+                "type": "string",
+                "maxLength": 160
+              },
+              "finished_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "duration_ms": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "那次呼叫的實測耗時（started_at→finished_at；未知＝null）"
+              }
+            },
+            "required": [
+              "call_id",
+              "recording_id",
+              "node_id",
+              "component_id",
+              "finished_at",
+              "duration_ms"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "hit",
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "ControllerOutputCacheConfig": {
+        "description": "x-phasyn-extension：步驟輸出快取的上限。max_entries=0 關閉快取；超過任一上限時最久沒用到的項目先移出（只忘記，不刪檔）。",
+        "x-phasyn-extension": true,
+        "type": "object",
+        "properties": {
+          "max_entries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000,
+            "default": 256
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "default": 68719476736,
+            "description": "快取項目引用的檔案總大小上限（bytes；附件也算）"
+          }
+        },
+        "additionalProperties": false
+      },
+      "OutputCacheReport": {
+        "description": "x-phasyn-extension：GET /api/output-cache：步驟輸出快取的上限、用量與項目（最近用到的在前）。",
+        "x-phasyn-extension": true,
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "provider_id": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "node_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "component_id": {
+                  "type": "string",
+                  "maxLength": 160
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "last_used_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "hits": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "size_bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "files": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "key",
+                "provider_id",
+                "node_id",
+                "component_id",
+                "created_at",
+                "last_used_at",
+                "hits",
+                "size_bytes",
+                "files"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "enabled",
+          "max_entries",
+          "max_bytes",
+          "entries",
+          "total_bytes",
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "OutputCacheClearResult": {
+        "description": "x-phasyn-extension：DELETE /api/output-cache：移出的項目數（只忘記快取項目；檔案留給產生它的 run 與儲存清理）。",
+        "x-phasyn-extension": true,
+        "type": "object",
+        "properties": {
+          "removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "removed",
+          "entries"
+        ],
         "additionalProperties": false
       }
     }

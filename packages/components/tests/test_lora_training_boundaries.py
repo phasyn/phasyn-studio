@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -118,3 +119,75 @@ def test_a_logo_the_detector_could_not_place_drops_the_clip() -> None:
     assert [t["clip_id"] for t in out["train"]] == ["a1"]
     assert out["train"][0]["loss_masks"] == logo
     assert out["rejected"]["a2"] == "logo"
+
+
+def test_a_reused_selection_keeps_clips_and_captions_and_takes_this_jobs_overlays() -> (
+    None
+):
+    logo = {"region": [1040, 0, 1280, 90], "reason": "static_overlay"}
+    band = {"region": [0, 610, 1280, 736], "reason": "subtitles"}
+    dataset = {
+        "clips": [
+            {**_clip("a1", "s01", "train", "0" * 32), "loss_masks": [logo]},
+            _clip("a2", "s01", "train", "f" * 32),
+            _clip("h1", "s02", "heldout", "1" * 32),
+        ]
+    }
+    previous = {
+        "train": [{"clip_id": "a1", "caption": "old caption", "loss_masks": [band]}],
+        "heldout": [{"clip_id": "h1", "caption": "held caption", "loss_masks": []}],
+        "eval": ["h1"],
+    }
+    out = selection.reuse(dataset, previous)
+    assert [t["clip_id"] for t in out["train"]] == ["a1"]
+    assert out["train"][0]["caption"] == "old caption"
+    assert out["train"][0]["loss_masks"] == [logo, band]
+    assert out["eval"] == ["h1"]
+    assert out["rejected"] == {"a2": "not_reused"}
+    with pytest.raises(ComponentError):
+        selection.reuse(
+            dataset,
+            {"train": [{"clip_id": "zz", "caption": "x", "loss_masks": []}]},
+        )
+    cut = {
+        "clips": [
+            dataset["clips"][0],
+            dataset["clips"][1],
+            {**dataset["clips"][2], "rejected": "no_other_shot"},
+        ]
+    }
+    left = selection.reuse(cut, previous)
+    assert left["heldout"] == []
+    assert left["eval"] == []
+    assert left["rejected"]["h1"] == "technical:no_other_shot"
+
+
+def test_a_preference_pair_trains_only_when_both_of_its_clips_are_usable() -> None:
+    def clip(cid: str, pair: str, side: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "clip_id": cid,
+            "source_id": "p0001",
+            "role": "train",
+            "preference": {"pair": pair, "side": side},
+            **extra,
+        }
+
+    dataset = {
+        "clips": [
+            clip("w1-win", "p0001-w1", "win"),
+            clip("w1-lose", "p0001-w1", "lose"),
+            clip("w2-win", "p0001-w2", "win"),
+            clip("w2-lose", "p0001-w2", "lose", rejected="too_few_frames"),
+        ]
+    }
+    out = selection.preference(dataset, {"p0001": "two fighters face each other"})
+    assert [t["clip_id"] for t in out["train"]] == ["w1-win", "w1-lose"]
+    assert {t["preference"]["side"] for t in out["train"]} == {"win", "lose"}
+    assert all(t["caption"] == "two fighters face each other" for t in out["train"])
+    assert out["rejected"] == {
+        "w2-lose": "technical:too_few_frames",
+        "w2-win": "pair_incomplete",
+    }
+    assert out["stats"]["pairs"] == 1
+    assert out["heldout"] == []
+    assert out["eval"] == []

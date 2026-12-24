@@ -152,6 +152,16 @@ def conflict_error(group: str, members: Sequence[Member]) -> ComponentError:
     )
 
 
+def resident_error(group: str, members: Sequence[Member]) -> ComponentError:
+    """A replacement that would stop a resident member (refused because the request asked to keep residents)."""
+    names = "、".join(member.component_id for member in members)
+    return ComponentError(
+        "EXCLUSIVE_GROUP_CONFLICT",
+        f"互斥群組 {group} 已由常駐元件 {names} 載入；這個請求只替換用到才載入的成員（keep_resident），沒有停止任何元件",
+        details=details(group, members),
+    )
+
+
 def refusal(target: Member, members: Iterable[Member]) -> ComponentError | None:
     """Why ``target`` may not load now (None when its group is free); used for the final synchronous check."""
     group = target.exclusive_group
@@ -177,4 +187,5 @@ __all__ = [
     "is_busy",
     "is_holder",
     "refusal",
+    "resident_error",
 ]

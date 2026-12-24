@@ -44,6 +44,7 @@ SOURCE_DIRS = [
     "runtimes/qimg/src",
     "runtimes/rife/src",
     "runtimes/seedvr2/src",
+    "runtimes/performance/src",
 ]
 # The H3 numerical recipe raises only dynamic diagnostics (f-strings) that never reach a catalog.
 SKIP_SUBTREES = ("runtimes/h3/src/phasyn_h3/recipe/",)

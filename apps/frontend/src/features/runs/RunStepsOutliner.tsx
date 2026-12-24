@@ -36,13 +36,14 @@ export function RunStepsOutliner({
     const kind = providerKind(descriptor?.provider_id);
     const state = statusSpec("step", step.state);
     const ms = elapsedMs(step.started_at, step.finished_at, step.state === "running" ? now : null);
+    const cached = step.output_cache?.hit === true;
     return {
       id: step.step_id,
       label: step.step_id,
       icon: kind.icon,
       iconTone: kind.tone,
-      ...(ms === null ? {} : { detail: formatElapsed(ms) }),
-      title: `${step.step_id} · ${step.component_id ?? "—"} · ${state.label}`,
+      ...(cached ? { detail: t("快取") } : ms === null ? {} : { detail: formatElapsed(ms) }),
+      title: `${step.step_id} · ${step.component_id ?? "—"} · ${state.label}${cached ? ` · ${t("快取")}` : ""}`,
       dot: state.tone,
       dotLabel: state.label,
     };

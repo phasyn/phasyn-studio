@@ -33,11 +33,41 @@
       "required": true,
       "transport": "file",
       "description": "Rendered MP4"
+    },
+    {
+      "name": "first_frame",
+      "type_id": "media.image.v1",
+      "required": false,
+      "transport": "file",
+      "description": "First painted PNG before video compression"
+    },
+    {
+      "name": "last_frame",
+      "type_id": "media.image.v1",
+      "required": false,
+      "transport": "file",
+      "description": "Last painted PNG before video compression"
     }
   ],
   "parameters_schema": {
     "type": "object",
-    "properties": {},
+    "properties": {
+      "cel_finish": {
+        "type": "boolean",
+        "default": false,
+        "description": "Apply local ISNet background softening to color boards before H3 encoding"
+      },
+      "cel_smooth": {
+        "type": "boolean",
+        "default": false,
+        "description": "Reduce low-contrast grain on painted areas when cel_finish is applied"
+      },
+      "export_endpoints": {
+        "type": "boolean",
+        "default": false,
+        "description": "Publish the first and last painted PNGs for shot generation"
+      }
+    },
     "additionalProperties": false
   },
   "settings_schema": {
@@ -106,7 +136,23 @@
       },
       "invoke": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "cel_finish": {
+            "type": "boolean",
+            "default": false,
+            "description": "Apply local ISNet background softening to color boards before H3 encoding"
+          },
+          "cel_smooth": {
+            "type": "boolean",
+            "default": false,
+            "description": "Reduce low-contrast grain on painted areas when cel_finish is applied"
+          },
+          "export_endpoints": {
+            "type": "boolean",
+            "default": false,
+            "description": "Publish the first and last painted PNGs for shot generation"
+          }
+        },
         "additionalProperties": false
       },
       "recording": {
@@ -185,5 +231,5 @@
   },
   "models": [],
   "license": "Apache-2.0",
-  "capability_version": "1.0.0"
+  "capability_version": "1.3.0"
 }

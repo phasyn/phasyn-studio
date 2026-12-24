@@ -62,6 +62,7 @@ from .._arguments import validate_keywords
 from ..accel_load import check_resident_dit
 from ..acceleration import SDPA_BACKED_PROVIDERS
 from ..attention_runtime import prepare_dit_attention, subblock_video_query_indices
+from ..attn_rows import packed_rows
 from ..bundles import (
     SafetensorsStreamWriter,
     TensorDecl,
@@ -72,7 +73,7 @@ from ..bundles import (
 )
 from ..errors import InvalidStageInput, UnsupportedCombination
 from ..fp8_linear import KERNEL_ID, call_counts as fp8_linear_call_counts
-from ..lora import ptd_hops
+from ..lora import lora_rescaler, ptd_hops
 from ..lora_inplace import call_counts, set_chunk_tokens
 from ..lora_policy import LORA_ACCUMULATE, check_lora_schedule, specs_of
 from ..measure import StepTimer, dit_flop
@@ -81,6 +82,8 @@ from ..nag import NagSession
 from ..pdd import check_pdd_schedule, verify_heads_installed
 from ..ref_kv_cache import RefKvSession, planned_skip
 from ..sigmas import SigmaGrid, load_sigma_grid
+from ..sparse_attention import SparseAttention
+from . import motion_guide
 from .assemble_inputs import load_conditioning, load_references
 from .common import StageRun, requested, seed_of, task_of
 from .layout import (
@@ -194,6 +197,39 @@ def _condition_noise(run: StageRun) -> None:
 def run(run: StageRun) -> StageResult:
     """Run the joint audio and video denoising loop."""
     return cast("StageResult", dit_trace.run_stage(run, _run))
+
+
+def _open_sparse(
+    run: StageRun,
+    model: Any,
+    positive: Any,
+    packed: dict[str, Any],
+    conflicts: tuple[Any, ...],
+) -> SparseAttention | None:
+    """Require the supported attention layout before binding the native session."""
+    if run.stage.get("native_sparse") is not True:
+        return None
+    if (
+        run.policy.mode != "approximate"
+        or run.policy.attention_provider_effective not in nag_rules.ATTENTION_PROVIDERS
+        or any(v is not None for v in conflicts)
+    ):
+        raise UnsupportedCombination(
+            "SPARSE_ATTN_CONFLICT", "稀疏注意力與目前的去噪設定不相容"
+        )
+    rows = packed_rows(
+        seq_len=int(packed["seq_len"]),
+        used=int(packed["cu_seqlens"][1]),
+        text_len=int(packed["text_pos"].numel()),
+        stream_layout=packed["stream_layout"],
+    )
+    return SparseAttention(
+        model,
+        positive,
+        rows=rows,
+        steps=int(run.plan["schedule"]["planned_updates"]),
+        device=run.provider.torch_device(),
+    )
 
 
 def _run(run: StageRun) -> StageResult:
@@ -314,6 +350,23 @@ def _run(run: StageRun) -> StageResult:
             ),
             observed,
         )
+        if run.stage.get("motion_guide") is not None:
+            on_step = motion_guide.wrap(
+                run,
+                on_step,
+                positive.video_target_slice,
+                video_noise.to(device),
+                sigmas_video,
+            )
+        sparse = _open_sparse(
+            run,
+            model,
+            positive,
+            packed,
+            (ref_cache, nag_session, cache_policy, refining),
+        )
+        if sparse is not None:
+            forward = sparse.wrap_forward(forward)
         attention.mark_loop_start()
         with dit_trace.scope("pre_loop_sync"):
             run.provider.backend.synchronize()
@@ -322,6 +375,7 @@ def _run(run: StageRun) -> StageResult:
             dit_trace.scope("loop"),
             contextlib.nullcontext() if ref_cache is None else ref_cache.active(),
             contextlib.nullcontext() if nag_session is None else nag_session.active(),
+            contextlib.nullcontext() if sparse is None else sparse.active(),
             _compile_context(run, model) as compiled,
             chunked_mlp(model, int(positive.seq_len)) as mlp_chunk,
             (
@@ -402,6 +456,9 @@ def _run(run: StageRun) -> StageResult:
         compiled,
         cached,
     )
+    if sparse is not None:
+        metadata["native_sparse"] = sparse.report()
+        run.fact("NATIVE_SPARSE", metadata["native_sparse"])
     _publish_denoised_latents(
         _PublishDenoisedLatentsInputs(
             run, decls, metadata, audio_latent, video_latent, lora_runtime, acceleration
@@ -501,12 +558,32 @@ def _ptd_prepare(
     return ptd, refined
 
 
-def _prepare_lora_runtime(model: Any, policy: Any) -> dict[str, Any] | None:
-    """Re-chunk the resident DiT's in-place LoRA wrappers for this plan (``lora_inplace``)."""
+def _prepare_lora_runtime(
+    model: Any, policy: Any, requested_scales: Any = None
+) -> dict[str, Any] | None:
+    """Re-chunk the in-place LoRA wrappers for this plan and install this call's LoRA strengths.
+
+    The strengths are ``lora_scales`` (the configured ones when the call asks for none); the wrappers are
+    the resident DiT's ``lora_inplace`` ones.
+    """
     if policy is None:
+        if requested_scales:
+            raise UnsupportedCombination(
+                "LORA_SCALES_WITHOUT_LORA", "lora_scales 需要掛了 LoRA 的 DiT"
+            )
         return None
     if policy.merge_mode != "dynamic":
+        if requested_scales:
+            raise UnsupportedCombination(
+                "LORA_SCALES_MERGED", "LoRA 已合併進權重（merge），不能逐次改強度"
+            )
         return {"accumulate": "merged"}
+    rescaler = lora_rescaler(model)
+    if rescaler is None and requested_scales:
+        raise UnsupportedCombination(
+            "LORA_SCALES_UNSUPPORTED", "這個 DiT 的 LoRA（PTD）不能逐次改強度"
+        )
+    scales = None if rescaler is None else rescaler.apply(requested_scales)
 
     wrapped = set_chunk_tokens(model, policy.chunk_tokens)
     if wrapped == 0:
@@ -519,7 +596,11 @@ def _prepare_lora_runtime(model: Any, policy: Any) -> dict[str, Any] | None:
         "dynamic_chunk_tokens": policy.chunk_tokens,
         "wrapped_layers": wrapped,
         "_calls_before": call_counts(model),
-    }
+    } | (
+        {"scales": scales}
+        if scales is not None and (requested_scales or scales["changed"])
+        else {}
+    )
 
 
 def _prepare_fp8_runtime(model: Any) -> dict[str, Any] | None:
@@ -1332,7 +1413,9 @@ def _prepare_transformer_request(
         lora_heads = verify_heads_installed(
             model, run.policy.lora, planned_updates=planned
         )
-        lora_runtime = _prepare_lora_runtime(model, run.policy.lora)
+        lora_runtime = _prepare_lora_runtime(
+            model, run.policy.lora, run.stage.get("lora_scales")
+        )
         fp8_runtime = _prepare_fp8_runtime(model)
         positive = MiniMaxH3DenoiseBranch(
             packed=packed,

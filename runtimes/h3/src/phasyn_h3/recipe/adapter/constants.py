@@ -52,6 +52,9 @@ LATENT_T_GROUP = 5  # SG:time_request.py:13-16  ((F - 5) // 17) * 5 + 2
 LATENT_T_HEAD = 2  # SG:time_request.py:13-16  (latent frames of the leading 5 frames)
 AUDIO_LATENT_HZ = 40  # SG:time_request.py:27-29  round(seconds * 40)
 FRAME_ALIGNMENT_RULE = "sglang_h3_17n_plus_5"
+# Explicit local FL2VA inserts, one to three full groups after the initial five.
+# These are outside the published duration range. No rounding into this set.
+INSERT_FRAMES = tuple(FRAME_OFFSET + n * FRAME_GROUP for n in (1, 2, 3))
 
 # --- space ------------------------------------------------------------------
 CANVAS_MULTIPLE = 32  # SG:resolved_plan.py:45 ; SG:canvas.py:22

@@ -17,7 +17,7 @@ export function PrevisDialog({ shot }: { shot: StudioShot }) {
           {t("構圖預演")}
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-w-5xl" onKeyDown={(e) => { e.stopPropagation(); }}>
+      <DialogContent className="max-h-[94dvh] max-w-7xl" onKeyDown={(e) => { e.stopPropagation(); }}>
         <DialogHeader>
           <DialogTitle>
             {t("構圖預演")} · {shot.title}

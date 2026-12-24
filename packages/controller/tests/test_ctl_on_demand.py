@@ -265,7 +265,14 @@ def test_idle_on_demand_member_is_replaced(tmp_path: Path) -> None:
             done = await h.wait_run(run["run_id"])
             assert done["state"] == "succeeded", done
             assert loader.starts() == [
-                ("dit-b", {"action": "start", "replace_exclusive": True})
+                (
+                    "dit-b",
+                    {
+                        "action": "start",
+                        "replace_exclusive": True,
+                        "keep_resident": True,
+                    },
+                )
             ]
             assert node.components["dit-a"]["state"] == "stopped"
 
@@ -306,7 +313,14 @@ def test_member_needed_by_a_ready_step_is_not_swapped(tmp_path: Path) -> None:
             done = await h.wait_run(run["run_id"])
             assert done["state"] == "succeeded", done
             assert loader.starts() == [
-                ("dit-b", {"action": "start", "replace_exclusive": True})
+                (
+                    "dit-b",
+                    {
+                        "action": "start",
+                        "replace_exclusive": True,
+                        "keep_resident": True,
+                    },
+                )
             ]
 
     asyncio.run(scenario())

@@ -22,6 +22,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import ComponentError
 from .captions import build_caption, identity_problems, review_problems
 from .constants import CLIP_HEIGHT, CLIP_WIDTH
 
@@ -240,6 +241,65 @@ def select(
     }
 
 
+def reuse(dataset: Mapping[str, Any], previous: Mapping[str, Any]) -> dict[str, Any]:
+    """An earlier job's selection on this job's clips: the same train and held-out clips, captions and eval picks.
+
+    ``previous`` holds ``train`` and ``heldout`` items (``clip_id``, ``caption``, ``loss_masks``) and ``eval``. Only
+    what this job changes comes from its own clips: their static-overlay masks (cutting); the earlier job's other
+    masks (a subtitle band) stay. Every clip of the earlier selection must exist in this job's cut; one the cut
+    rejects (no other shot to take its references from, say) is left out with that reason.
+    """
+    by_id = {str(c["clip_id"]): c for c in dataset.get("clips") or []}
+    wanted = [*(previous.get("train") or []), *(previous.get("heldout") or [])]
+    missing = [str(p["clip_id"]) for p in wanted if str(p["clip_id"]) not in by_id]
+    if missing:
+        raise ComponentError(
+            "INVALID_ARGUMENT",
+            f"要重用的選片有 {len(missing)} 段不在這次切出的片段裡（來源或切割設定不同）",
+            details={"missing": missing[:20]},
+        )
+
+    def item(prev: Mapping[str, Any]) -> dict[str, Any]:
+        clip = by_id[str(prev["clip_id"])]
+        kept = [
+            dict(m)
+            for m in prev.get("loss_masks") or []
+            if m.get("reason") != "static_overlay"
+        ]
+        return {
+            "clip_id": str(prev["clip_id"]),
+            "source_id": clip["source_id"],
+            "role": clip["role"],
+            "caption": str(prev["caption"]),
+            "loss_masks": [dict(m) for m in clip.get("loss_masks") or []] + kept,
+        }
+
+    # a reused clip this job's cut rejects (e.g. no other shot to take references from) is left out, with that reason
+    usable = {cid for cid, clip in by_id.items() if not clip.get("rejected")}
+    train = [
+        item(p) for p in previous.get("train") or [] if str(p["clip_id"]) in usable
+    ]
+    held = [
+        item(p) for p in previous.get("heldout") or [] if str(p["clip_id"]) in usable
+    ]
+    chosen = {t["clip_id"] for t in train} | {h["clip_id"] for h in held}
+    rejected = {
+        cid: (
+            f"technical:{by_id[cid]['rejected']}" if cid not in usable else "not_reused"
+        )
+        for cid in sorted(by_id)
+        if cid not in chosen
+    }
+    return {
+        "train": train,
+        "heldout": held,
+        "eval": [str(e) for e in previous.get("eval") or [] if str(e) in usable],
+        "rejected": rejected,
+        "stats": _stats(train, held, rejected),
+        "leakage": {"removed": [], "threshold_bits": DUPLICATE_BITS, "split": "reused"},
+    }
+
+
 def _public(item: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: item[key]
@@ -252,6 +312,63 @@ def _count(values: Iterable[str]) -> dict[str, int]:
     for value in values:
         out[value] = out.get(value, 0) + 1
     return dict(sorted(out.items()))
+
+
+def preference(
+    dataset: Mapping[str, Any], prompts: Mapping[str, str]
+) -> dict[str, Any]:
+    """Every preference pair whose two clips the cut kept, as training items; nothing is held out or reviewed.
+
+    ``prompts`` maps a pair id (the clips' ``source_id``) to the prompt both of its renders were made with; it is
+    the training caption of the pair's clips. A pair loses both clips when one is rejected. Identity words in a
+    prompt are counted, not removed (the caller writes the training prompts).
+    """
+    clips = list(dataset.get("clips") or [])
+    sides: dict[str, set[str]] = {}
+    for clip in clips:
+        if not clip.get("rejected"):
+            mark = clip["preference"]
+            sides.setdefault(str(mark["pair"]), set()).add(str(mark["side"]))
+    whole = {pair for pair, got in sides.items() if got == {"win", "lose"}}
+    rejected: dict[str, str] = {}
+    train: list[dict[str, Any]] = []
+    for clip in clips:
+        cid = str(clip["clip_id"])
+        if clip.get("rejected"):
+            rejected[cid] = f"technical:{clip['rejected']}"
+        elif str(clip["preference"]["pair"]) not in whole:
+            rejected[cid] = "pair_incomplete"
+        else:
+            train.append(
+                {
+                    "clip_id": cid,
+                    "source_id": str(clip["source_id"]),
+                    "role": "train",
+                    "caption": str(prompts[str(clip["source_id"])]),
+                    "loss_masks": [],
+                    "preference": dict(clip["preference"]),
+                }
+            )
+    stats = _stats(train, [], rejected) | {
+        "pairs": len(whole),
+        "prompt_identity_warnings": sum(
+            1
+            for pid in sorted({t["source_id"] for t in train})
+            if identity_problems(prompts[pid])
+        ),
+    }
+    return {
+        "train": train,
+        "heldout": [],
+        "eval": [],
+        "rejected": dict(sorted(rejected.items())),
+        "stats": stats,
+        "leakage": {
+            "removed": [],
+            "threshold_bits": DUPLICATE_BITS,
+            "split": "preference",
+        },
+    }
 
 
 def _stats(
@@ -269,4 +386,11 @@ def _stats(
     }
 
 
-__all__ = ["DUPLICATE_BITS", "SelectionOptions", "hamming", "select"]
+__all__ = [
+    "DUPLICATE_BITS",
+    "SelectionOptions",
+    "hamming",
+    "preference",
+    "reuse",
+    "select",
+]

@@ -18,13 +18,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import re
 import time
 import types
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from functools import cache
 from pathlib import Path
 from typing import Any, override
@@ -323,6 +324,7 @@ def layers() -> types.SimpleNamespace:
             self.base = base
             self.rank, self.alpha = rank, float(alpha)
             self.scale = float(alpha) / float(rank)
+            self.enabled = True
             dev = (
                 next((b.device for b in base.buffers()), None)
                 or next(base.parameters()).device
@@ -343,6 +345,8 @@ def layers() -> types.SimpleNamespace:
         @override
         def forward(self, x: Any) -> tuple[Any, Any]:
             out, bias = self.base(x)
+            if not self.enabled:
+                return out, bias
             h = F.linear(x, self.lora_A.to(x.dtype))
             return out + F.linear(h, (self.lora_B * self.scale).to(x.dtype)), bias
 
@@ -399,6 +403,19 @@ def lora_modules(model: Any) -> list[tuple[str, Any]]:
     """(name, module) of every LoRA layer, in model order."""
     cls = layers().LoRALinear
     return [(n, m) for n, m in model.named_modules() if isinstance(m, cls)]
+
+
+@contextlib.contextmanager
+def lora_disabled(model: Any) -> Iterator[None]:
+    """Run the frozen base model: every LoRA layer passes its input through the base linear only."""
+    mods = [m for _, m in lora_modules(model)]
+    for m in mods:
+        m.enabled = False
+    try:
+        yield
+    finally:
+        for m in mods:
+            m.enabled = True
 
 
 def lora_parameters(model: Any) -> list[Any]:
@@ -651,6 +668,7 @@ __all__ = [
     "layers",
     "load_lora_state",
     "load_w8_model",
+    "lora_disabled",
     "lora_modules",
     "lora_parameters",
     "lora_state",

@@ -98,6 +98,7 @@ const ERROR_TEXTS: Readonly<Record<string, ErrorText>> = {
   FILE_HASH_MISMATCH: { headline: () => t("檔案雜湊不符"), hint: () => t("檔案雜湊不符：重新取得檔案；不會重跑上游步驟補檔。") },
   INTEGRITY_MISMATCH: { headline: () => t("完整性檢查不符"), hint: () => t("檔案已變更或未通過完整性檢查：重新取得檔案；不會重跑上游步驟補檔。") },
   MEDIA_INCOMPLETE: { headline: () => t("媒體未完成"), hint: () => t("媒體未完成：這不是完整成片，原來源不受影響。") },
+  FACE_KEEP_UNSUITABLE: { headline: () => t("這個鏡頭不適合保留原臉"), hint: () => t("保留原臉只用在單人、臉夠大的鏡頭：關掉「保留原臉（單人鏡頭）」再修復，或不修復這個鏡頭。") },
   NETWORK_ERROR: { headline: () => t("無法連線主控"), hint: () => t("無法連線 Controller：確認服務後重新讀取狀態。") },
   PARSE_ERROR: { headline: () => t("回應不是有效的 JSON") },
   INVALID_RESPONSE: { headline: () => t("回應格式不正確") },

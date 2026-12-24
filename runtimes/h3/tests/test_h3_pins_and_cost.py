@@ -23,7 +23,7 @@ RECIPE = REPO / "runtimes/h3/src/phasyn_h3/recipe"
 
 def test_pin_table_is_complete_and_well_formed() -> None:
     labels = [label for group in pins.SOURCES.values() for label in group]
-    assert len(labels) == 68 == len(set(labels)) == len(pins.all_pins())
+    assert len(labels) == 73 == len(set(labels)) == len(pins.all_pins())
     for group in pins.SOURCES.values():
         for module, qualname, digest in group.values():
             assert module.startswith("sglang.multimodal_gen.runtime.") and qualname

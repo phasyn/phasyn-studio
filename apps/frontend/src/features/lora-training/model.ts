@@ -68,7 +68,7 @@ export function phaseSteps(job: Pick<LoraTraining, "phase" | "status">, detail: 
 }
 
 export const REJECT_LABEL: Record<string, string> = {
-  technical: t("技術條件不符（黑邊、跳切或格數不足）"),
+  technical: t("技術條件不符（黑邊、跳切、格數不足，或沒有符合規則的鏡頭可當參考圖）"),
   dropped_by_user: t("你移除的"),
   no_review: t("沒有反推結果"),
   review: t("不是手繪 2D 或有大字"),
@@ -78,6 +78,8 @@ export const REJECT_LABEL: Record<string, string> = {
   leak: t("和留出影片太像（避免洩漏）"),
   source_cap: t("同一來源太多"),
   logo: t("有浮水印或角標，但找不到位置遮掉"),
+  not_reused: t("不在重用的選片裡"),
+  pair_incomplete: t("同一組配對的另一支不能用"),
 };
 
 /** Overlays masked out of a clip's loss (and blanked in its reference stills), by mask reason. */
@@ -101,6 +103,8 @@ export interface ClipRow {
   sheet: FileRef | null;
   start_seconds: number | null;
   masks: string[];
+  /** A preference job's clip: its pair window and side (win = preferred, lose = rejected). */
+  preference: { pair: string; side: "win" | "lose" } | null;
 }
 
 function str(v: unknown): string | null {
@@ -138,6 +142,30 @@ export function clipRows(job: LoraTraining): ClipRow[] {
     sheet: fileRef(r["sheet"]),
     start_seconds: num(r["start_seconds"]),
     masks: Array.isArray(r["masks"]) ? r["masks"].filter((m): m is string => typeof m === "string") : [],
+    preference: preferenceMark(r["preference"]),
+  }));
+}
+
+function preferenceMark(v: unknown): ClipRow["preference"] {
+  if (!isRecord(v)) return null;
+  const pair = str(v["pair"]);
+  const side = v["side"];
+  return pair !== null && (side === "win" || side === "lose") ? { pair, side } : null;
+}
+
+export interface PairInfo {
+  pair_id: string;
+  label: string;
+  prompt: string;
+}
+
+/** A preference job's pairs (two renders of one prompt, one preferred); [] for a plain job. */
+export function pairs(job: LoraTraining): PairInfo[] {
+  const list: unknown[] = Array.isArray(job.pairs) ? job.pairs : [];
+  return list.filter(isRecord).map((p) => ({
+    pair_id: str(p["pair_id"]) ?? "",
+    label: str(p["label"]) ?? "",
+    prompt: str(p["prompt"]) ?? "",
   }));
 }
 
@@ -274,15 +302,23 @@ const EVENT_TEXT: Record<string, string> = {
   chunk_paused: t("訓練暫停後會自動接續"),
   auto_resume: t("自動接續訓練"),
   compare_started: t("開始強度比較"),
+  compare_background: t("比較在其他裝置上進行，訓練繼續"),
+  compare_done: t("一輪強度比較完成"),
+  training_held: t("暫緩下一段訓練"),
+  training_released: t("繼續下一段訓練"),
+  route_on_trainer: t("比較路線有步驟和訓練共用裝置：比較與訓練無法同時進行"),
   waiting_decision: t("比較完成，等你決定"),
   stopped_component: t("暫時卸下閒置的影片模型"),
   restored_component: t("重新載入先前卸下的模型"),
   restore_failed: t("先前卸下的模型沒能重新載入"),
+  resident_displaced: t("比較期間常駐的影片模型被換下（不是這個工作停的，需另外重新載入）"),
   eval_component: t("準備比較用的 DiT"),
   error: t("出錯，已暫停"),
   busy_retry: t("裝置忙碌，稍後重送"),
   watchdog_stall: t("進度停住太久，已停止，會從存檔接續"),
   stall_retry: t("重送停住的比較"),
+  replaced_component: t("原本的元件無法使用，改用另一個"),
+  waiting_component: t("等元件可以使用後再試"),
   cancel_requested: t("要求取消"),
   resumed: t("繼續"),
   stop_training: t("停止訓練並用目前的 LoRA 比較"),

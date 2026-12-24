@@ -12,6 +12,7 @@ import type {
   Port,
   RecorderConfig,
   RunStepComponentLoad,
+  RunStepOutputCache,
   RunStepPreview,
   SceneDocument,
   StudioWorkOrigin,
@@ -95,6 +96,8 @@ export interface RunStepView {
    * 正在載入模型；phase=waiting（state=waiting）＝暫時不能載入，reason／message 說明原因。呼叫送出後沒有這個欄位（null）。
    */
   component_load?: RunStepComponentLoad | null;
+  /** 步驟輸出快取（x-phasyn-extension）：hit=true＝沒有送出呼叫，輸出是先前同鍵呼叫的同一批檔案。 */
+  output_cache: RunStepOutputCache | null;
 }
 
 const STEP_STATES: readonly StepState[] = ["pending", "waiting", "running", "succeeded", "failed", "cancelled", "interrupted", "skipped"];
@@ -219,7 +222,28 @@ export function parseRunStep(stepId: string, raw: unknown): RunStepView {
     load_revision: typeof record["load_revision"] === "number" ? record["load_revision"] : null,
     preview: state === "running" ? asRunStepPreview(record["preview"]) : null,
     component_load: state === "running" || state === "waiting" ? asRunStepComponentLoad(record["component_load"]) : null,
+    output_cache: asRunStepOutputCache(record["output_cache"]),
   };
+}
+
+export function asRunStepOutputCache(value: unknown): RunStepOutputCache | null {
+  if (!isRecord(value)) return null;
+  const { hit, key, stored, skipped_reason, source } = value;
+  if (typeof hit !== "boolean" || typeof key !== "string") return null;
+  const out: RunStepOutputCache = { hit, key };
+  if (typeof stored === "boolean") out.stored = stored;
+  if (typeof skipped_reason === "string") out.skipped_reason = skipped_reason;
+  if (isRecord(source) && typeof source["node_id"] === "string" && typeof source["component_id"] === "string") {
+    out.source = {
+      call_id: strOrNull(source["call_id"]),
+      recording_id: strOrNull(source["recording_id"]),
+      node_id: source["node_id"],
+      component_id: source["component_id"],
+      finished_at: strOrNull(source["finished_at"]),
+      duration_ms: typeof source["duration_ms"] === "number" ? source["duration_ms"] : null,
+    };
+  }
+  return out;
 }
 
 export function runSteps(run: WireRun): RunStepView[] {

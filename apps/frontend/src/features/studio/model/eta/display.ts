@@ -25,15 +25,24 @@ export function planEtaText(eta: PlanEta): string {
       ? t("預估 {total}（{low}–{high}）", { total, low: formatEtaClock(eta.lowSeconds), high: formatEtaClock(eta.highSeconds) })
       : t("預估 {total}", { total });
   const records = eta.samples !== null ? [t("依本機 {samples} 次紀錄", { samples: eta.samples })] : [];
-  return joinInline([head, ...records, ...(eta.basis === "approx" ? [t("僅供參考")] : [])]);
+  return joinInline([head, ...records, ...approxNote(eta.basis, eta.borrowed)]);
 }
+
+/** 「借用其他元件的紀錄」 when a step has no record of its own, else 「僅供參考」 for an approximate estimate. */
+function approxNote(basis: string, borrowed: boolean | undefined): string[] {
+  if (borrowed === true) return [t("借用其他元件的紀錄")];
+  return basis === "approx" ? [t("僅供參考")] : [];
+}
+
+/** Tooltip of a borrowed estimate. */
+export const BORROWED_DETAIL = (): string => t("部分元件還沒有自己的成本紀錄：借用同一種元件在這台機器（或同一個元件在其他機器）的紀錄，誤差較大，第一次生成後改用自己的紀錄");
 
 /** One segment's estimate in a table cell: 「預估 1 分 15 秒（1:10–1:30）」 (「僅供參考」 when approximate), or 「尚無預估」. */
 export function segmentEtaText(eta: SegmentEta | null | undefined): string {
   if (!eta || eta.basis === "unknown" || eta.basis === "partial") return t("尚無預估");
   const total = formatEta(eta.seconds, { approx: false });
   const head = eta.low !== undefined && eta.high !== undefined ? t("預估 {total}（{low}–{high}）", { total, low: formatEtaClock(eta.low), high: formatEtaClock(eta.high) }) : t("預估 {total}", { total });
-  return eta.basis === "approx" ? joinInline([head, t("僅供參考")]) : head;
+  return joinInline([head, ...approxNote(eta.basis, eta.borrowed)]);
 }
 
 /** The line shown instead of an estimate. */

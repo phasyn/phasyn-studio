@@ -83,8 +83,20 @@ def _with_links(ref: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
         stack.extend(reversed(list(file_links(current).values())))
 
 
-def _output_files(run: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+def _reused(step: Any) -> bool:
+    """A step output cache hit: its outputs are files another run's call made."""
+    return (
+        isinstance(step, Mapping)
+        and (step.get("output_cache") or {}).get("hit") is True
+    )
+
+
+def _output_files(
+    run: Mapping[str, Any], *, reused: bool = False
+) -> Iterator[Mapping[str, Any]]:
     for step in (run.get("steps") or {}).values():
+        if _reused(step) is not reused:
+            continue
         outputs = step.get("outputs") if isinstance(step, Mapping) else None
         if not isinstance(outputs, Mapping):
             continue
@@ -102,8 +114,10 @@ def _output_files(run: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 
 
 def produced_files(run: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """這個 run 產生、要刪除的檔案（計畫順序=步驟與輸出順序；去重；排除 run 請求引用的檔案）."""
+    """這個 run 產生、要刪除的檔案（計畫順序=步驟與輸出順序；去重；排除 run 請求引用的檔案與重用快取的步驟輸出）."""
     excluded = {file_key(ref) for ref in referenced_files(run.get("request"))}
+    # files a step reused from the output cache belong to the run that made them, wherever this run passes them on
+    excluded |= {file_key(ref) for ref in _output_files(run, reused=True)}
     seen: set[FileKey] = set()
     out: list[dict[str, Any]] = []
     for ref in _output_files(run):
@@ -263,12 +277,18 @@ class RunPurge:
     ) -> dict[str, Any]:
         files = produced_files(run)
         library = self.ctl.studio.library_file_keys()
+        cached = self.ctl.runner.output_cache.file_keys()
         for item in files:
             key = (item["node_id"], item["file_id"])
             if key in library:
                 item.update(
                     status="kept",
                     message="已加入 Studio 專案素材庫，保留檔案（只移除 run 與 take）",
+                )
+            elif key in cached:
+                item.update(
+                    status="kept",
+                    message="步驟輸出快取仍引用這個檔案，保留檔案（清空快取後由儲存清理回收）",
                 )
             elif keep is not None and key in keep:
                 item.update(status="kept", message=keep[key])

@@ -1,0 +1,153 @@
+{
+ "_comment": "Synthetic novel-studio sample for tests (phasyn_components.testing.novel_studio_fake). Not real data.",
+ "works": [
+  {
+   "id": 7,
+   "title": "測試作品",
+   "synopsis": "合成資料",
+   "updatedAt": 1,
+   "lastEditedAt": 1
+  },
+  {
+   "id": 8,
+   "title": "空作品",
+   "synopsis": "",
+   "updatedAt": 1,
+   "lastEditedAt": 1
+  }
+ ],
+ "asset_seeds": {
+  "101": 1,
+  "102": 2,
+  "103": 3,
+  "104": 1
+ },
+ "images": {
+  "7": [
+   [
+    1,
+    101,
+    "甲｜無背景立繪 v1（試作）"
+   ],
+   [
+    2,
+    102,
+    "甲｜人設單（作者原稿）"
+   ],
+   [
+    3,
+    103,
+    "乙｜參考圖 三面+表情 v1（試作）"
+   ],
+   [
+    4,
+    104,
+    "乙｜立繪（與甲同檔）"
+   ]
+  ],
+  "8": []
+ },
+ "codex": {
+  "7": [
+   {
+    "id": 31,
+    "category": "character",
+    "name": "甲｜甲-測試-角色",
+    "images": [
+     1,
+     2
+    ],
+    "roles": [
+     "portrait",
+     "reference"
+    ],
+    "body": "> 測試面板\n\n## 基本資料\n| 項目 | 內容 |\n|---|---|\n| 全名 | 甲-測試-角色（設定） |\n| 稱呼 | 小甲 |\n| 種族 | 測試族 |\n| 年齡 | 十歲 |\n| 身高體型 | 120cm，嬌小 |\n\n## 外觀\n- **髮**：藍色短髮。\n\n## ⚠待作者確認\n1. 身高是否固定。\n2. 服裝季節版本。\n\n## 畫面生成描述（人設用）\n藍色短髮、灰色眼睛、白色上衣。\n\n---\n\n## 畫面生成描述（舊稿）\n不應被採用的舊描述。\n"
+   },
+   {
+    "id": 32,
+    "category": "character",
+    "name": "乙",
+    "images": [
+     3,
+     4
+    ],
+    "roles": [
+     "reference",
+     "portrait"
+    ],
+    "body": "## 外觀\n綠髮。"
+   },
+   {
+    "id": 33,
+    "category": "character",
+    "name": "丙",
+    "images": [],
+    "roles": [],
+    "body": ""
+   },
+   {
+    "id": 34,
+    "category": "place",
+    "name": "測試城",
+    "images": [],
+    "roles": [],
+    "body": "城市"
+   }
+  ],
+  "8": []
+ },
+ "volumes": {
+  "7": [
+   {
+    "id": 1,
+    "title": "第一卷 - 測試",
+    "kind": "manuscript",
+    "position": 0,
+    "chapters": [
+     {
+      "id": 11,
+      "title": "序章 - 開始",
+      "position": 0,
+      "updatedAt": 1
+     },
+     {
+      "id": 12,
+      "title": "第三話 - 晨間散步",
+      "position": 1,
+      "updatedAt": 1
+     }
+    ]
+   },
+   {
+    "id": 2,
+    "title": "附錄",
+    "kind": "reference",
+    "position": 1,
+    "chapters": []
+   }
+  ],
+  "8": []
+ },
+ "chapters": {
+  "11": {
+   "id": 11,
+   "workId": 7,
+   "title": "序章 - 開始",
+   "body": "第一段。\n\n第二段。",
+   "updatedAt": 1
+  },
+  "12": {
+   "id": 12,
+   "workId": 7,
+   "title": "第三話 - 晨間散步",
+   "body": "天亮了。\n花開了。\n\n鳥叫了。",
+   "updatedAt": 1
+  }
+ },
+ "errors": {
+  "route": "找不到",
+  "asset": "圖片不存在",
+  "chapter": "章節不存在",
+  "work": "作品不存在或已在回收桶"
+ }
+}

@@ -10,6 +10,7 @@ export {
   deriveStudioRoutes,
   engineUnavailable,
   findRoute,
+  pickDefaultRoute,
   UNASSIGNED_ROUTE,
   type ComponentSlot,
   type StudioRoute,

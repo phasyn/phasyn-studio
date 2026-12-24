@@ -54,6 +54,11 @@ export interface PipelineTool extends FixToolBase {
    * saved pipeline's fixed size); a source of unknown size keeps the saved value.
    */
   nativeShortSide?: string;
+  /**
+   * The same tool with the original take's faces put back after restoring (保留原臉, single-character shots only), in
+   * order of preference; the dialog offers it as an option that is off by default.
+   */
+  faceKeepPipelines?: readonly string[];
 }
 
 export type FixTool = FlowTool | PipelineTool;
@@ -75,6 +80,7 @@ export const FIX_TOOLS: readonly FixTool[] = [
   {
     id: "restore", kind: "pipeline", group: "quality", icon: Sparkles, name: () => t("畫質修復"), description: () => t("SeedVR2 以原解析度整段修復模糊與雜訊"),
     pipelines: ["restore-take-local"], input: "video", output: "final", result: "take", nativeShortSide: "restore",
+    faceKeepPipelines: ["restore-take-facekeep-local"],
   },
   {
     id: "upscale", kind: "pipeline", group: "quality", icon: Maximize2, name: () => t("超分 2×"), description: () => t("Anime4K 放大兩倍，保留幀數與聲音"),
@@ -83,6 +89,7 @@ export const FIX_TOOLS: readonly FixTool[] = [
   {
     id: "finish", kind: "pipeline", group: "quality", icon: Focus, name: () => t("修復並補幀"), description: () => t("以原解析度一次完成畫質修復、補幀與首尾影格檢查"),
     pipelines: ["finish-take-local"], input: "video", output: "final", result: "take", nativeShortSide: "restore",
+    faceKeepPipelines: ["finish-take-facekeep-local"],
   },
   {
     id: "interpolate", kind: "pipeline", group: "motion", icon: Activity, name: () => t("補幀 2×"), description: () => t("RIFE 讓動作更順，長度與聲音不變"),
@@ -178,7 +185,7 @@ export function restoreShortSide(width: number | null, height: number | null): n
 }
 
 export function toolForPipeline(pipelineId: string): PipelineTool | null {
-  for (const tool of FIX_TOOLS) if (tool.kind === "pipeline" && tool.pipelines.includes(pipelineId)) return tool;
+  for (const tool of FIX_TOOLS) if (tool.kind === "pipeline" && (tool.pipelines.includes(pipelineId) || tool.faceKeepPipelines?.includes(pipelineId) === true)) return tool;
   return null;
 }
 

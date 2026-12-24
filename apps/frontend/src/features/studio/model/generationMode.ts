@@ -3,6 +3,7 @@
 // its references — so the project document needs no field for it. The edit tools' routes (延展, 重繪, 控制) are no 方式.
 // Choosing a 方式 sets the route and the first-frame setting together (modeChange): the two can no longer disagree,
 // which is what made "continue from the previous shot" fail with a technical message before.
+// Auto-select native PAI 8 for text, first-frame and reference modes. Explicitly selected routes are kept by modeChange.
 // Route ranking for a 方式 (rankModeRoutes), best first:
 //   1. routes that can render it now (ready; continuing also needs the frame extractor on the DiT's machine);
 //   2. the route this shot last rendered successfully with in that task (switching back restores it);
@@ -15,7 +16,7 @@ import type { Catalog, StudioProject, StudioShot, StudioTake } from "@/api/gener
 import { predecessor } from "./continuity";
 import type { ShotPatch } from "./project";
 import type { RoutePurpose } from "./providerTraits";
-import { findRoute, routeContinuity, type ComponentSlot, type RouteTask, type StudioRoute } from "./routes";
+import { findRoute, isDefaultVideoRoute, routeContinuity, type ComponentSlot, type RouteTask, type StudioRoute } from "./routes";
 
 /** performance: a performance video drives a character image; audio: a voice or sound track drives it (studio_creative routes). */
 export type GenerationMode = "references" | "continue" | "image" | "text" | "performance" | "audio";
@@ -121,11 +122,12 @@ export function rankModeRoutes(mode: GenerationMode, { project, shot, routes, ca
     route.id === project.defaults.route ? 0 : 1,
     (current?.mainNodeId != null && current.mainNodeId !== "") && route.mainNodeId === current.mainNodeId ? 0 : 1,
     route.experimental ? 1 : 0,
+    route.id === `${route.capability}-local` ? 0 : 1,
   ];
   const compare = (a: readonly number[], b: readonly number[]) => a.reduce((result, value, index) => result || value - (b[index] ?? 0), 0);
   return routes
     .map((route, index) => ({ route, index, rank: key(route) }))
-    .filter(({ route }) => routeFitsMode(route, mode))
+    .filter(({ route }) => routeFitsMode(route, mode) && (mode === "performance" || mode === "audio" || isDefaultVideoRoute(route)))
     .sort((a, b) => compare(a.rank, b.rank) || a.index - b.index)
     .map(({ route }) => route);
 }

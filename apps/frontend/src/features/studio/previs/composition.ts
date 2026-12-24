@@ -1,6 +1,8 @@
 import { PerspectiveCamera, Vector3 } from "three";
 import type { StudioPrevis, StudioPrevisLayer, StudioPrevisPose } from "@/api/generated/contracts";
 import { t } from "@/i18n";
+import { drawingAt, MAX_IMAGE_SOURCES, sourceIds, validDrawings } from "../model/drawings";
+import { blockingIssue } from "./blocking";
 
 const INITIAL_POSE: StudioPrevisPose = { frame: 0, x: 50, y: 50, scale: 100 };
 export const DEFAULT_SCENE: StudioPrevis = {
@@ -32,9 +34,11 @@ export function writeKey(keys: StudioPrevisPose[], pose: StudioPrevisPose): Stud
 }
 
 export function invalidScene(scene: StudioPrevis): string | null {
+  const issue = blockingIssue(scene.blocking);
+  if (issue !== null) return issue;
   if (
     new Set(scene.layers.map((layer) => layer.id)).size !== scene.layers.length ||
-    scene.layers.some((layer) => (layer.kind === "image") !== (layer.item_id !== null))
+    scene.layers.some((layer) => !validDrawings(layer)) || sourceIds(scene).size > MAX_IMAGE_SOURCES
   )
     return t("預演圖層的識別或素材設定無效。");
   if (
@@ -132,7 +136,7 @@ export function paint(
       shape(ctx, layer, x, y, h);
       return;
     }
-    const image = images.get(layer.item_id ?? "");
+    const image = images.get(drawingAt(layer, frame) ?? "");
     if (!image) throw new Error(t("預演圖層的圖片尚未載入。"));
     const w = (h * image.naturalWidth) / image.naturalHeight;
     if (!depth) {

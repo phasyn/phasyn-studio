@@ -1,0 +1,22 @@
+{
+  "component_id": "face-keep-check",
+  "label": "保留原臉・單人鏡頭檢查（CPU）",
+  "provider_id": "media.face_keep_check",
+  "runtime_id": "performance-cpu",
+  "autostart": false,
+  "folder": "生成/影片/修復",
+  "settings": {
+    "load": {
+      "model_path": "/path/to/models/deepghs/anime-head-detect-v1.5-s.onnx",
+      "device": {
+        "kind": "cpu",
+        "id": "cpu",
+        "resource_group": "cpu-performance"
+      }
+    },
+    "invoke": {},
+    "recording": {
+      "mode": "detailed"
+    }
+  }
+}

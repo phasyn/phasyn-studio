@@ -145,3 +145,33 @@ async def test_conflict_busy_and_replace(tmp_path: Path) -> None:
         # a restarting member is not its own holder
         assert (await control(node, "d2", "restart"))["_status"] == 200
         await node.wait_state("d2", "ready")
+
+
+async def test_keep_resident_never_stops_a_resident_member(tmp_path: Path) -> None:
+    """An automatic replacement (keep_resident) stops only on-demand holders; a resident one refuses and stays."""
+    config = make_config(
+        tmp_path,
+        components=[
+            member("res"),
+            {**member("od"), "load_policy": "on_demand"},
+            member("new"),
+        ],
+    )
+    async with running_node(config) as node:
+        await node.start_ready("res")
+        body = {"action": "start", "replace_exclusive": True, "keep_resident": True}
+        response = await node.client.post("/api/components/new/control", json=body)
+        doc = {**response.json(), "_status": response.status_code}
+        assert_refused(doc, "EXCLUSIVE_GROUP_CONFLICT", ["res"])
+        assert (await node.component("res"))["state"] == "ready"
+        assert node.service.instances["res"].process is not None
+        assert (await node.component("new"))["state"] == "stopped"
+
+        # the same request against an idle on-demand holder replaces it
+        assert (await control(node, "res", "stop"))["_status"] == 200
+        await node.wait_state("res", "stopped")
+        await node.start_ready("od")
+        response = await node.client.post("/api/components/new/control", json=body)
+        assert response.status_code == 200, response.json()
+        await node.wait_state("new", "ready")
+        assert (await node.component("od"))["state"] == "stopped"

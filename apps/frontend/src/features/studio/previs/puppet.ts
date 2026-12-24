@@ -3,8 +3,12 @@ import type { StudioPrevisRig } from "@/api/generated/contracts";
 
 /** Reusable joint and limb geometry; one unit spans the neutral puppet's height. Its face points towards +Z. */
 export class PuppetGeometry {
-  readonly ball = new SphereGeometry(1, 18, 12);
-  readonly rod = new CylinderGeometry(1, 0.82, 1, 14);
+  readonly ball: SphereGeometry;
+  readonly rod: CylinderGeometry;
+  constructor(preview = false) {
+    this.ball = new SphereGeometry(1, preview ? 12 : 18, preview ? 8 : 12);
+    this.rod = new CylinderGeometry(1, 0.82, 1, preview ? 10 : 14);
+  }
   dispose() {
     this.ball.dispose();
     this.rod.dispose();

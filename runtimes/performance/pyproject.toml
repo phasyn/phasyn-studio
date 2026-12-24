@@ -18,6 +18,8 @@ force-exclude = true
 [project.entry-points."phasyn.providers"]
 "media.body_performance" = "phasyn_performance.provider:BodyPerformanceProvider"
 "media.depth_control" = "phasyn_performance.map_provider:DepthControlProvider"
+"media.face_keep" = "phasyn_performance.face_keep_provider:FaceKeepProvider"
+"media.face_keep_check" = "phasyn_performance.face_keep_provider:FaceKeepCheckProvider"
 "media.person_mask" = "phasyn_performance.map_provider:PersonMaskProvider"
 "media.pose_control" = "phasyn_performance.provider:PoseControlProvider"
 "media.portrait_performance" = "phasyn_performance.provider:PortraitPerformanceProvider"

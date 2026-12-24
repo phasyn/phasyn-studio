@@ -1,7 +1,7 @@
 // The shot action menu of the shot list and the delete confirmation. Actions only change the project document;
 // removing a shot never deletes files on a Node or run records by itself. The focus goes back to the shot list, whose
 // current shot follows the Studio's (a copy, or the neighbour of a deleted shot, becomes the current one).
-import { ArrowDown, ArrowUp, CircleCheck, Clapperboard, Copy, Eye, EyeOff, MonitorPlay, SquarePen, Trash2, type LucideIcon } from "lucide-react";
+import { ArrowDown, ArrowUp, CircleCheck, Clapperboard, Copy, CopyPlus, Eye, EyeOff, MonitorPlay, SquarePen, Trash2, type LucideIcon } from "lucide-react";
 import { useNavigate } from "react-router";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ const ICONS: Record<ShotActionId, LucideIcon> = {
   openSource: MonitorPlay,
   openInEdit: SquarePen,
   duplicate: Copy,
+  duplicateEmpty: CopyPlus,
   moveEarlier: ArrowUp,
   moveLater: ArrowDown,
   toggleTimeline: EyeOff,
@@ -53,6 +54,7 @@ function OpenShotMenu({ menuId, menu, onClose, onRequestDelete }: ShotMenuProps 
     openSource: () => { actions.openInSource(shotId); },
     openInEdit: () => void navigate(`/studio/edit?${query}&shot=${encodeURIComponent(shotId)}`),
     duplicate: () => void actions.duplicate(shotId),
+    duplicateEmpty: () => void actions.duplicate(shotId, false),
     moveEarlier: () => void actions.move(shotId, -1),
     moveLater: () => void actions.move(shotId, 1),
     toggleTimeline: () => void actions.setInTimeline(shotId, position < 0),

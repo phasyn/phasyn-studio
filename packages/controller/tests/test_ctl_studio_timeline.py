@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, override
+from unittest.mock import patch
 
 import pytest
 from controller_support import (
@@ -317,6 +318,78 @@ def test_timeline_commands_are_all_or_nothing_under_the_revision(
                     json={"revision": 0, "commands": [{"op": "master", "gain_db": 0}]},
                 )
             ).status_code == 404
+
+    asyncio.run(scenario())
+
+
+def test_collect_drawings_checks_every_file_before_saving_one_revision(
+    tmp_path: Path,
+) -> None:
+    class Frames(FakeNode):
+        @override
+        def _outputs(
+            self, component_id: str, body: dict[str, Any]
+        ) -> dict[str, dict[str, Any]]:
+            assert component_id == "frames" and body["step_id"] == "draw"
+            return {
+                name: {
+                    "type_id": "media.image.v1",
+                    "file": self.publish_file(name.encode(), "image/png", metadata),
+                }
+                for name, metadata in (
+                    ("image", {"width": 1280, "height": 736}),
+                    ("image_2", {"width": True, "height": 99999}),
+                )
+            }
+
+    async def scenario() -> None:
+        outputs = [port(k, "media.image.v1") for k in ("image", "image_2")]
+        node = Frames(
+            NODE_A, ENDPOINT_A, [descriptor(NODE_A, "frames", outputs=outputs)]
+        )
+        node.files = FileStore(tmp_path / "frames", NODE_A)
+        async with Harness(tmp_path / "ctl") as h:
+            await h.add_node(node)
+            await saved(h, project([shot("s1", [])]))
+            started = await h.start_run(
+                pipeline(
+                    [step("draw", NODE_A, "frames")],
+                    outputs={
+                        "pose_0": {"from_step": "draw", "output": "image"},
+                        "pose_2": {"from_step": "draw", "output": "image_2"},
+                    },
+                )
+            )
+            run = await h.wait_run(started["run_id"])
+            commands = [
+                {
+                    "op": "collect_output",
+                    "run_id": run["run_id"],
+                    "output_key": key,
+                    "name": key,
+                    "expected_source_sha256": run["outputs"][key]["file"]["sha256"],
+                }
+                for key in ("pose_0", "pose_2")
+            ]
+            url = f"{PROJECTS}/p1/timeline/commands"
+            broken = [commands[0], {**commands[1], "expected_source_sha256": "0" * 64}]
+            bad = await h.client.post(url, json={"revision": 1, "commands": broken})
+            assert bad.status_code == 422
+            assert not (await read(h)).get("library")
+            with patch.object(h.ctl.runs, "read", wraps=h.ctl.runs.read) as lookup:
+                result = await h.client.post(
+                    url, json={"revision": 1, "commands": commands}
+                )
+                assert result.status_code == 200, result.text
+                lookup.assert_called_once_with(run["run_id"])
+            doc = await read(h)
+            assert doc["revision"] == 2
+            a, b = doc["library"]
+            assert (a["width"], a["height"]) == (1280, 736)
+            assert b["width"] is None and b["height"] is None
+            for item, command in zip(doc["library"], commands, strict=True):
+                assert item["source"]["output_key"] == command["output_key"]
+                assert item["file"]["sha256"] == command["expected_source_sha256"]
 
     asyncio.run(scenario())
 

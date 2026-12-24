@@ -413,7 +413,20 @@ def apply_lora_policy(
                 )
             item["ptd"] = _attach_ptd_hops(module, spec, prepared)
         facts["loaded"].append(item)
+    if policy.merge_mode == "dynamic" and not any(s.hop_files for s in policy.specs):
+        module._phasyn_lora_rescaler = LoraRescaler(
+            module, policy.specs, _wrapped_layers(module), device=device
+        )
     return facts
+
+
+def _wrapped_layers(module: Any) -> list[str]:
+    """The DiT's LoRA-wrapped layers (read back from the module after the attach)."""
+    return sorted(
+        name
+        for name, sub in module.named_modules()
+        if getattr(sub, "lora_A", None) is not None and hasattr(sub, "disable_lora")
+    )
 
 
 def _apply_stack(
@@ -467,6 +480,10 @@ def _apply_stack(
             )
     if not pdd_specs:
         ensure_no_pdd_heads(module)
+    if policy.merge_mode == "dynamic":
+        module._phasyn_lora_rescaler = LoraRescaler(
+            module, policy.specs, list(combined.layers), device=device
+        )
     return {
         **policy.as_dict(),
         "loaded": items,
@@ -619,18 +636,149 @@ def _attach_ptd_hops(
     }
 
 
+MAX_LORA_SCALE = 4.0
+
+
+class LoraRescaler:
+    """Strength changes of the LoRAs attached to a resident DiT, without loading the DiT again.
+
+    Each call states the strengths it wants (missing members keep their configured strength); when they differ
+    from the installed ones, every member file is read and prepared again with the load's own path
+    (``prepare_adapter``) and each wrapped layer gets the factors ``stack_factors`` builds for those strengths —
+    the same arithmetic a fresh load with that stack performs, so the result is the same as such a load. A
+    member at 0 is left out (a fresh load would not attach it); a layer no member keeps turns its LoRA off and
+    runs the base layer as an unwrapped DiT would. Members whose strength is part of a contract (an accelerator
+    with output heads, a per-step adapter, a LoRA baked into a fixed AdaLN cache) cannot change.
+    """
+
+    def __init__(
+        self,
+        module: Any,
+        specs: tuple[LoraSpec, ...] | list[LoraSpec],
+        layers: list[str],
+        *,
+        device: Any,
+    ) -> None:
+        """Remember the configured stack and the wrapped layers; nothing is copied."""
+        self.module = module
+        self.specs = list(specs)
+        self.layers = list(layers)
+        self.device = device
+        self.configured = {spec.lora_id: float(spec.scale) for spec in self.specs}
+        self.installed = dict(self.configured)
+        self.changes = 0
+
+    def _fixed(self, spec: LoraSpec) -> bool:
+        return bool(spec.is_pdd or spec.hop_files or spec.adaln_handling == "sidecar")
+
+    def wanted(self, requested: Mapping[str, Any] | None) -> dict[str, float]:
+        """The strengths a call asks for (unknown members, fixed members and out-of-range values are refused)."""
+        wanted = dict(self.configured)
+        for lora_id, value in (requested or {}).items():
+            spec = next((s for s in self.specs if s.lora_id == lora_id), None)
+            if spec is None:
+                raise _reject(
+                    "LORA_SCALE_UNKNOWN", f"lora_scales：這個 DiT 沒有 LoRA {lora_id}"
+                )
+            scale = float(value)
+            if not 0.0 <= scale <= MAX_LORA_SCALE:
+                raise _reject(
+                    "LORA_SCALE_RANGE",
+                    f"lora_scales：{lora_id} 的強度必須介於 0 與 {MAX_LORA_SCALE}",
+                )
+            if self._fixed(spec) and scale != self.configured[lora_id]:
+                raise _reject(
+                    "LORA_SCALE_FIXED",
+                    f"lora_scales：{lora_id} 的強度由取樣契約或 AdaLN 快取固定",
+                )
+            wanted[lora_id] = scale
+        return wanted
+
+    def apply(self, requested: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Install the strengths a call asks for (back to the configured ones when it asks for none)."""
+        wanted = self.wanted(requested)
+        if wanted == self.installed:
+            return {"changed": False, "scales": wanted}
+        members = []
+        for spec in self.specs:
+            if wanted[spec.lora_id] == 0.0:
+                continue
+            path = lora_file(spec)
+            verify_lora_file(path, spec)
+            raw, metadata = read_lora_file(path)
+            members.append(
+                (
+                    spec,
+                    wanted[spec.lora_id],
+                    prepare_adapter(self.module, spec, raw, metadata),
+                )
+            )
+            del raw
+        off = 0
+        lora_path = "+".join(spec.lora_id for spec, _scale, _prepared in members)
+        for name in self.layers:
+            wrapper = self.module.get_submodule(name)
+            parts = [
+                Contribution(
+                    lora_id=spec.lora_id,
+                    a=prepared.tensors[f"{name}.lora_A"],
+                    b=prepared.tensors[f"{name}.lora_B"],
+                    rank=spec.rank,
+                    alpha=spec.alpha,
+                    scale=scale,
+                    offset=prepared.tensors.get(f"{name}.lora_output_offset"),
+                )
+                for spec, scale, prepared in members
+                if name in prepared.layers
+            ]
+            if not parts:
+                wrapper.disable_lora = True
+                off += 1
+                continue
+            stacked = stack_factors(parts, layer=name)
+            _set_layer_factors(
+                wrapper,
+                _LayerFactors(
+                    stacked.a,
+                    stacked.b,
+                    stacked.offset,
+                    stacked.rank,
+                    stacked.alpha,
+                    stacked.strength,
+                ),
+                device=self.device,
+                lora_path=lora_path,
+            )
+            wrapper.disable_lora = False
+        self.installed = wanted
+        self.changes += 1
+        return {
+            "changed": True,
+            "scales": wanted,
+            "layers_off": off,
+            "changes": self.changes,
+        }
+
+
+def lora_rescaler(module: Any) -> LoraRescaler | None:
+    """The resident DiT's strength control (None: no dynamic LoRA, a PTD LoRA or the merge arm)."""
+    return getattr(module, "_phasyn_lora_rescaler", None)
+
+
 def ptd_hops(module: Any) -> PtdHops | None:
     """The resident DiT's PTD per-step adapters, None for a one-adapter LoRA."""
     return getattr(module, "_phasyn_ptd_hops", None)
 
 
 __all__ = [
+    "LoraRescaler",
     "PreparedAdapter",
     "PtdHops",
     "apply_lora_policy",
     "attach_dynamic",
     "ensure_no_pdd_heads",
     "lora_file",
+    "lora_rescaler",
     "prepare_adapter",
     "ptd_hops",
     "read_lora_file",
@@ -816,33 +964,62 @@ class _InstallDynamicFactorsInputs(NamedTuple):
     merge: Any
 
 
+class _LayerFactors(NamedTuple):
+    a: Any
+    b: Any
+    offset: Any
+    rank: int
+    alpha: float
+    strength: float
+
+
+def _set_layer_factors(
+    wrapper: Any, factors: _LayerFactors, *, device: Any, lora_path: Any
+) -> int:
+    """Install one layer's factors on its wrapper (dynamic); returns their device bytes."""
+    a = factors.a.to(device=device)
+    b = factors.b.to(device=device)
+    # the registry alpha, never SGLang's alpha=rank fallback (pipeline.py:797-815); a stack's
+    # concatenated layers carry alpha = rank and the (shared or folded) scale as strength
+    wrapper.lora_rank = factors.rank
+    wrapper.lora_alpha = factors.alpha
+    wrapper.set_lora_weights(
+        a,
+        b,
+        lora_path=lora_path,
+        strength=factors.strength,
+        clear_existing=True,
+        merge_weights=False,
+        output_offset=None
+        if factors.offset is None
+        else factors.offset.to(device=device),
+    )
+    for param in (wrapper.lora_A, wrapper.lora_B, wrapper.lora_output_offset):
+        if (
+            param is not None
+        ):  # inference only: never build autograd state on the factors
+            param.requires_grad_(requires_grad=False)
+    return int(a.numel() * a.element_size() + b.numel() * b.element_size())
+
+
 def _install_dynamic_factors(inputs: _InstallDynamicFactorsInputs) -> Any:
     wrappers, prepared, device, spec, lora_path, merge = inputs
     factor_bytes = 0
     for name, wrapper in wrappers.items():
-        a = prepared.tensors[f"{name}.lora_A"].to(device=device)
-        b = prepared.tensors[f"{name}.lora_B"].to(device=device)
-        offset = prepared.tensors.get(f"{name}.lora_output_offset")
-        factor_bytes += a.numel() * a.element_size() + b.numel() * b.element_size()
-        # the registry alpha, never SGLang's alpha=rank fallback (pipeline.py:797-815); a stack's
-        # concatenated layers carry alpha = rank and the (shared or folded) scale as strength
         rank, alpha, strength = prepared.layer_scaling(name, spec)
-        wrapper.lora_rank = rank
-        wrapper.lora_alpha = alpha
-        wrapper.set_lora_weights(
-            a,
-            b,
+        factor_bytes += _set_layer_factors(
+            wrapper,
+            _LayerFactors(
+                prepared.tensors[f"{name}.lora_A"],
+                prepared.tensors[f"{name}.lora_B"],
+                prepared.tensors.get(f"{name}.lora_output_offset"),
+                rank,
+                alpha,
+                strength,
+            ),
+            device=device,
             lora_path=lora_path,
-            strength=strength,
-            clear_existing=True,
-            merge_weights=False,
-            output_offset=None if offset is None else offset.to(device=device),
         )
-        for param in (wrapper.lora_A, wrapper.lora_B, wrapper.lora_output_offset):
-            if (
-                param is not None
-            ):  # inference only: never build autograd state on the factors
-                param.requires_grad_(requires_grad=False)
         if merge:
             if not wrapper.can_merge_base_weight:
                 raise _reject(

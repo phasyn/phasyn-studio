@@ -36,6 +36,8 @@ if TYPE_CHECKING:  # pragma: no cover
 # logical role -> (upstream output names, upstream stage ids / input names)
 _ROLE_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "prepared": (("prepared",), ("prepare_media",)),
+    "storyboard": (("storyboard",), ()),
+    "motion_guide": (("motion_guide",), ()),
     "conditioning": (("conditioning",), ("encode_conditioning",)),
     "references": (("references",), ("encode_references",)),
     "adaln": (("adaln",), ("prepare_adaln",)),

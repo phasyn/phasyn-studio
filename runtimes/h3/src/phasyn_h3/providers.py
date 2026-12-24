@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, override
 
-from phasyn_components import upstream
+from phasyn_components import output_cache, upstream
 from phasyn_components.canonical import canonical_json
 from phasyn_components.errors import ComponentError
 from phasyn_components.ids import new_id
@@ -44,6 +44,7 @@ from phasyn_components.provider import (
 from phasyn_components.weights import WeightPlan
 
 from . import budget, bundles, references, refimage, refshape, te_share
+from .attention_plan import use_native_attention
 from .config import (
     ROLE_COMPONENTS,
     SGLANG_REVISION,
@@ -63,6 +64,7 @@ from .config import (
 from .lora_facts import (
     FACTS_BUDGET_BYTES,
     lora_catalog,
+    matches_pai8_contract,
     pai_compatibility,
     pai_stack_compatibility,
 )
@@ -84,8 +86,11 @@ from .plan import (
     model_manifest,
 )
 from .recipe.adapter import ref_kv_rules
+from .recipe.adapter.constants import INSERT_FRAMES
 from .recipe.adapter.cost_model import dit_cost_model, text_encoder_cost_model
+from .recipe.adapter.geometry import has_keyframe_pair
 from .recipe.adapter.loras import stack_accepted_steps, stack_problems
+from .recipe.runtime import PROVIDER_VERSION
 from .recipe.runtime.denoise_cache_rules import (
     approximation,
     step_budget,
@@ -107,6 +112,7 @@ CONDITIONING = "h3.conditioning.tap50.v1"
 PREPARED = "h3.prepared-media.v1"
 REFERENCES = "h3.references.v1"
 VIDEO_REFERENCES = references.VIDEO_REFERENCES
+MOTION_GUIDE = "h3.motion-guide.v1"
 AUDIO_REFERENCES = references.AUDIO_REFERENCES
 MATERIALS = "h3.materials.v1"
 VIDEO_LATENT = "video.final-latent.v1"
@@ -473,6 +479,9 @@ class H3Provider(BaseProvider):
     label: ClassVar[str] = ""
     inputs: ClassVar[list[Port]] = []
     outputs: ClassVar[list[Port]] = []
+    # True: the outputs are a function of the inputs, the invoke parameters and the loaded model (no seed, no clock),
+    # so the Controller may reuse an earlier call's outputs (facts.output_cache)
+    output_cacheable: ClassVar[bool] = False
 
     @classmethod
     def describe(cls, settings: Mapping[str, Any] | None) -> Description:
@@ -492,6 +501,8 @@ class H3Provider(BaseProvider):
             )
         cost_model = cost_model_facts(cls.role, settings)
         facts: dict[str, Any] = {} if cost_model is None else {"cost_model": cost_model}
+        if cls.output_cacheable:
+            facts["output_cache"] = output_cache.declaration(PROVIDER_VERSION)
         if cls.role == "dit":
             facts["draft_refinement"] = {
                 "version": 1,
@@ -771,6 +782,8 @@ class ConditioningProvider(H3Provider):
     role = "conditioning"
     kind = "conditioning.encode"
     label = "MiniMax H3 文字條件編碼（Qwen3-VL hidden-state tap 50；不是 chat 文字）"
+    # no seed and no clock: prepare (resize, frame sampling) and the Qwen3-VL tap read only inputs, parameters, load
+    output_cacheable = True
     inputs: ClassVar[list[Port]] = [
         Port(
             "prompt",
@@ -840,6 +853,21 @@ class ConditioningProvider(H3Provider):
     ]
 
     @override
+    def warm(self, ctx: LoadContext) -> None:
+        """Defer Qwen when preparing media or when warm-up would evict it."""
+        self._deferred: str | None
+        phase = (ctx.settings.get("invoke") or {}).get("phase")
+        if phase == "prepare":
+            self._deferred = "素材前處理不使用文字編碼器"
+        elif self.offload.get("after_use") == "drop":
+            self._deferred = "用完即釋放，預載權重無法供後續編碼重用"
+        else:
+            self._deferred = None
+            super().warm(ctx)
+        if self._deferred:
+            ctx.recorder.note(self._deferred)
+
+    @override
     def warm_components(self) -> list[tuple[str, str]]:
         return [("encode_conditioning", "text_encoder")]
 
@@ -848,7 +876,7 @@ class ConditioningProvider(H3Provider):
         """Load 紀錄：預載的是哪一份 TE，以及另一個 variant 的 job 會不會共用它（證明與原因，見 te_share）."""
         other = "ref2va" if self.variant == "fl2va" else "fl2va"
         instance = self._text_encoder_instance()
-        not_loaded = "load 時沒有預載 TE（ref2va 元件第一次 invoke 才載入）"
+        not_loaded = self._deferred or "ref2va 元件會在首次編碼時載入"
         return {
             "text_encoder_sharing": {
                 "own_variant": self.variant,
@@ -1267,6 +1295,8 @@ class ReferenceProvider(H3Provider):
     role = "reference"
     kind = "reference.encode"
     label = "MiniMax H3 參考素材 VAE encode（fl2va 首尾幀／ref2va 參考）"
+    # seed-free: every visual encode forks its own seed-42 RNG, the audio encode takes the posterior mean
+    output_cacheable = True
     inputs: ClassVar[list[Port]] = [
         Port(
             "prepared",
@@ -1346,6 +1376,8 @@ class _ScopedReferenceEncoder(H3Provider):
     out_port: ClassVar[str] = ""
     out_type: ClassVar[str] = ""
     short: ClassVar[str] = ""
+    # seed-free: every visual encode forks its own seed-42 RNG, the audio encode takes the posterior mean
+    output_cacheable = True
 
     @override
     def warm(self, ctx: LoadContext) -> None:
@@ -1410,12 +1442,15 @@ class _ScopedReferenceEncoder(H3Provider):
                 elapsed_ms = round((time.perf_counter_ns() - started) / 1e6, 3)
                 marks.append({"completed": int(doc["completed"]), "at_ms": elapsed_ms})
 
+        files = {"prepared": prepared_path}
+        if self.scope == "visual" and _has_file(ctx, "storyboard"):
+            files["storyboard"] = ctx.input("storyboard").require_path("storyboard")
         try:
             out = self.stage(
                 ctx,
                 "encode_references",
                 plan,
-                inputs={"prepared": prepared_path},
+                inputs=files,
                 attachments=attachments,
                 allocator=allocator,
                 progress=progress,
@@ -1429,6 +1464,15 @@ class _ScopedReferenceEncoder(H3Provider):
                 payload_path=out["references.payload"].path,
                 kind=f"reference_latents.{self.scope}",
             )
+            if "storyboard" in files:
+                bundles.publish_bundle(
+                    ctx,
+                    port="motion_guide",
+                    type_id=MOTION_GUIDE,
+                    manifest_path=out["motion_guide"].path,
+                    payload_path=out["motion_guide.payload"].path,
+                    kind="motion_guide",
+                )
         finally:
             self.finish_call(ctx, allocator)
         record_encode_items(ctx, marks, sources)
@@ -1447,6 +1491,13 @@ class VideoEncodeProvider(_ScopedReferenceEncoder):
     out_port = "video_references"
     out_type = VIDEO_REFERENCES
     inputs: ClassVar[list[Port]] = [
+        Port(
+            "storyboard",
+            "media.video.v1",
+            required=False,
+            transport="file",
+            description="有首尾原畫的短鏡分鏡。影像需與目標畫布、24 fps 及格數相符，只讀畫面。",
+        ),
         Port(
             "prepared",
             PREPARED,
@@ -1469,7 +1520,14 @@ class VideoEncodeProvider(_ScopedReferenceEncoder):
             required=True,
             transport="file",
             description="影像參考 latent（partial bundle；h3.dit 與 audio_references 合併後等同 h3.reference）",
-        )
+        ),
+        Port(
+            "motion_guide",
+            MOTION_GUIDE,
+            required=False,
+            transport="file",
+            description="從動態分鏡編碼的動作引導，另接到 h3.dit。",
+        ),
     ]
 
     @override
@@ -1639,17 +1697,64 @@ def refine_request(
     return {"start_step": int(start_step)}
 
 
+def _stage_board(
+    ctx: RunContext,
+    params: Mapping[str, Any],
+    prepared_sha: str | None,
+    staging: tuple[dict[str, Path], dict[str, Path]],
+    *,
+    compatible: bool,
+) -> dict[str, Any] | None:
+    """Bind the board to this invocation without adding a conditioning block."""
+    strength = params.get("board_strength")
+    present = _has_file(ctx, "motion_guide")
+    if not present and strength is None:
+        return None
+    if (
+        not present
+        or isinstance(strength, bool)
+        or not isinstance(strength, (int, float))
+        or not 0 < strength <= 1
+    ):
+        raise ComponentError(
+            "INVALID_ARGUMENT",
+            "請同時提供 motion_guide 與大於 0、至多 1 的 board_strength",
+        )
+    if not compatible or not prepared_sha:
+        raise ComponentError(
+            "UNSUPPORTED_SETTING",
+            "分鏡需 FL2VA 雙原畫短鏡、PAI 8 步及對應前處理，不可混用其他引導、快取或分段採樣",
+        )
+    path, files, doc = bundles.materialize_bundle(
+        ctx.input("motion_guide"), port="motion_guide"
+    )
+    inputs, attachments = staging
+    if files.keys() & attachments.keys():
+        raise ComponentError("INVALID_ARGUMENT", "分鏡附件不可覆寫其他條件")
+    inputs["motion_guide"] = path
+    attachments.update(files)
+    return {
+        "strength": float(strength),
+        "prepared_payload_sha256": prepared_sha,
+        "payload_sha256": doc["payload"]["sha256"],
+    }
+
+
 def _denoise_options(
     refine: Mapping[str, Any] | None,
     nag: Mapping[str, Any] | None,
     *,
     observe_attention: bool = False,
+    lora_scales: Mapping[str, Any] | None = None,
+    guidance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return the optional denoise stage settings requested by this run."""
     options = {
         **({} if refine is None else {"refine": refine}),
         **({} if nag is None else {"nag": nag}),
         **({"observe_attention": True} if observe_attention else {}),
+        **({"lora_scales": dict(lora_scales)} if lora_scales else {}),
+        **(guidance or {}),
     }
     return options or None
 
@@ -1741,6 +1846,13 @@ class DitProvider(H3Provider):
             required=False,
             transport="file",
             description="影像參考 latent（h3.video_encode）；與 audio_references 在 DiT 內合併，不可與 references 同時接",
+        ),
+        Port(
+            "motion_guide",
+            MOTION_GUIDE,
+            required=False,
+            transport="file",
+            description="同一組首尾原畫的分鏡引導。與 board_strength 一起使用。",
         ),
         Port(
             "audio_references",
@@ -1835,6 +1947,22 @@ class DitProvider(H3Provider):
             }
         return out
 
+    def _lora_scales(self, params: Mapping[str, Any]) -> dict[str, Any] | None:
+        """This call's LoRA strengths (``lora_scales``), only for LoRAs this DiT has attached."""
+        scales = params.get("lora_scales")
+        if not scales:
+            return None
+        bound = {str(b.get("lora_id")) for b in self.lora_bindings}
+        unknown = sorted(set(scales) - bound)
+        if unknown:
+            raise ComponentError(
+                "INVALID_ARGUMENT",
+                f"lora_scales 只能調整這個 DiT 已掛的 LoRA；沒有 {', '.join(unknown)}",
+                status=422,
+                details={"unknown": unknown, "attached": sorted(bound)},
+            )
+        return dict(scales)
+
     def invoke(self, ctx: RunContext) -> None:
         """Execute the stage using the supplied inputs and publish its outputs."""
         from .instrument import DitInstrumentation  # noqa: PLC0415 - Keep runtime initialization on the operation that needs it.
@@ -1855,8 +1983,10 @@ class DitProvider(H3Provider):
             lora_bindings=self.lora_bindings,
         )
         cond_path, cond_att, cond_doc = _conditioning_for_dit(ctx, job, plan)
-        attachments = dict(cond_att)
-        stage_inputs = _initial_stage_files(ctx, cond_path, sigma_bytes)
+        stage_inputs, attachments = (
+            _initial_stage_files(ctx, cond_path, sigma_bytes),
+            dict(cond_att),
+        )
         refine, refine_identity = self._stage_refinement(
             ctx, params, plan, stage_inputs, attachments
         )
@@ -1865,10 +1995,30 @@ class DitProvider(H3Provider):
         prepared_path, prepared_doc, prepared_sha = _prepared_for_dit(
             ctx, job, attachments
         )
-        ref_path, ref_att = self._references(ctx, job, prepared_sha)
-        if ref_path is not None:
-            attachments.update(ref_att)
-            stage_inputs["references"] = ref_path
+        self._stage_references(ctx, job, prepared_sha, (stage_inputs, attachments))
+        sparse = (
+            "ext_attn" not in params
+            and refine is None
+            and nag is None
+            and runtime.cache is None
+            and use_native_attention(plan, self.options)
+        )
+        board = _stage_board(
+            ctx,
+            params,
+            prepared_sha,
+            (stage_inputs, attachments),
+            compatible=(
+                job.get("frames") in INSERT_FRAMES
+                and has_keyframe_pair(job)
+                and all(v is None for v in (refine, nag, runtime.cache))
+                and matches_pai8_contract(plan, self.variant)
+            ),
+        )
+        guidance = {
+            **({"motion_guide": board} if board else {}),
+            **({"native_sparse": True} if sparse else {}),
+        }
         allocator = self.start_call(ctx)
         adaln_mode = str((self.options.get("adaln") or {}).get("mode") or "off")
         try:
@@ -1927,7 +2077,11 @@ class DitProvider(H3Provider):
                     attachments=attachments,
                     allocator=allocator,
                     options=_denoise_options(
-                        refine, nag, observe_attention=runtime.observe_attention
+                        refine,
+                        nag,
+                        observe_attention=runtime.observe_attention,
+                        lora_scales=self._lora_scales(params),
+                        guidance=guidance,
                     ),
                 )
             finally:
@@ -1945,7 +2099,13 @@ class DitProvider(H3Provider):
                 "adaln": self.profile["adaln"],
                 "lora": [b.get("lora_id") for b in self.lora_bindings],
                 "seed": sampling.get("seed"),
+                **guidance,
                 **_lora_stack_identity(self.lora_bindings),
+                **(
+                    {"lora_scales": dict(params["lora_scales"])}
+                    if params.get("lora_scales")
+                    else {}
+                ),
             }
             if refine_identity is not None:
                 identity["refine"] = refine_identity
@@ -1963,6 +2123,19 @@ class DitProvider(H3Provider):
             )
         finally:
             self.finish_call(ctx, allocator)
+
+    def _stage_references(
+        self,
+        ctx: RunContext,
+        job: Mapping[str, Any],
+        prepared_sha: str | None,
+        staging: tuple[dict[str, Path], dict[str, Path]],
+    ) -> None:
+        stage_inputs, attachments = staging
+        ref_path, ref_att = self._references(ctx, job, prepared_sha)
+        if ref_path is not None:
+            attachments.update(ref_att)
+            stage_inputs["references"] = ref_path
 
     def _references(
         self, ctx: RunContext, job: Mapping[str, Any], prepared_sha: str | None

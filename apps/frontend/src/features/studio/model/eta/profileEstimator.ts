@@ -118,7 +118,7 @@ export function estimateSegment(input: SegmentEtaInput, route: EtaRoute, fits: r
       resourceGroup: step.resourceGroup,
       dependsOn: step.dependsOn,
       work: work.stages.filter((item) => stages.includes(item.stage)),
-      profile: selectProfile(fits, { nodeId: step.nodeId, componentId: step.componentId, ...(step.deviceId === undefined ? {} : { deviceId: step.deviceId }), ...(step.loadDigest === undefined ? {} : { loadDigest: step.loadDigest }), ...(step.sourceRevision === undefined ? {} : { sourceRevision: step.sourceRevision }) }),
+      profile: selectProfile(fits, { nodeId: step.nodeId, componentId: step.componentId, providerId: step.providerId ?? null, ...(step.deviceId === undefined ? {} : { deviceId: step.deviceId }), ...(step.loadDigest === undefined ? {} : { loadDigest: step.loadDigest }), ...(step.sourceRevision === undefined ? {} : { sourceRevision: step.sourceRevision }) }),
       ...optionalField("warm", continues ? true : step.warm),
       ...optionalField("loaded", continues ? true : step.loaded),
     };
@@ -141,6 +141,7 @@ export function toSegmentEta(estimate: Estimate | null): SegmentEta | null {
     basis: estimate.basis,
     ...(estimate.samples === null ? {} : { samples: estimate.samples }),
     ...(risk ? { risk } : {}),
+    ...(estimate.notes.some((note) => note.code === "BORROWED") ? { borrowed: true } : {}),
     steps,
     criticalPath: estimate.criticalPath,
   };

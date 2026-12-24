@@ -1,7 +1,9 @@
 """The resumable LoRA training loop (torch, lazily imported).
 
 Every step draws a source uniformly, a sample of it, a window of ``k`` latent frames and a timestep bin; the
-noise generator is seeded from (seed, step), so a resumed run continues the identical sequence of draws.
+noise generator is seeded from (seed, step), so a resumed run continues the identical sequence of draws. With the
+``flow_dpo`` objective a step draws a preference pair instead (its two samples share the window, the timestep and
+the noise) and trains on the Flow-DPO loss against the frozen base.
 
 A checkpoint (LoRA factors, AdamW state, scheduler, Python and torch RNG, step, counters, loss history) is
 written at least every ``checkpoint_seconds``, at the end of a chunk and whenever the run pauses; the newest
@@ -98,6 +100,12 @@ class Trainer:
         self.by_source: dict[str, list[int]] = {}
         for i, item in enumerate(self.samples):
             self.by_source.setdefault(item["source"], []).append(i)
+        self.objective = str(params.get("objective") or rules.OBJECTIVE_FLOW)
+        self.pairs = (
+            preference_pairs(self.samples)
+            if self.objective == rules.OBJECTIVE_FLOW_DPO
+            else []
+        )
         self.digest = rules.args_digest(self.params, samples_digest=samples_digest)
         self.grid = rules.timestep_grid(
             int(params["timestep_bins"]), sigma_min=float(params["sigma_min"])
@@ -126,6 +134,7 @@ class Trainer:
             "max_gpu_c": None,
         }
         self.refined: dict[int, Path] = {}
+        self.rebuilds: int | None = None
         self.last_save = -math.inf
         (self.dir / "ckpt").mkdir(parents=True, exist_ok=True)
 
@@ -227,10 +236,17 @@ class Trainer:
         gi = self.rng.randrange(len(self.grid))
         return si, w0, gi
 
-    def one_step(self) -> dict[str, Any]:
-        """One optimizer step; returns its record."""
+    def _draw_pair(self) -> tuple[int, int, int, int]:
+        win, lose = rules.draw_pair(self.rng, self.pairs)
+        k = int(self.params["window_latent_frames"])
+        w0 = rules.draw_window(
+            self.rng, int(self.samples[win]["meta"]["latent"]["t"]), k
+        )
+        return win, lose, w0, self.rng.randrange(len(self.grid))
+
+    def _prepared(self, si: int, w0: int) -> tuple[Any, Any, Any]:
+        """(prepared window, timestep plans, AdaLN slots or None) of one sample."""
         torch = self.rt.torch
-        si, w0, gi = self._draw()
         refined = torch.load(
             self.refined[si], map_location=self.rt.device, weights_only=True
         )
@@ -248,26 +264,70 @@ class Trainer:
             if getattr(self.model, "adaln_cache", None)
             else None
         )
-        rebuilds = getattr(getattr(self.model, "adaln_cache", None), "rebuilds", None)
+        # the rebuild count after the plans are in place (a second sample of a pair must not rebuild them)
+        self.rebuilds = getattr(
+            getattr(self.model, "adaln_cache", None), "rebuilds", None
+        )
         if self.counters["adaln_rebuilds_first"] is None:
-            self.counters["adaln_rebuilds_first"] = rebuilds
+            self.counters["adaln_rebuilds_first"] = self.rebuilds
+        return prep, plans, slots
+
+    def _forward(self, gen: Any) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        """Draw this step's data and run its loss forward: (loss, loss stats, draw record)."""
+        if self.objective == rules.OBJECTIVE_FLOW_DPO:
+            win, lose, w0, gi = self._draw_pair()
+            g = self.grid[gi]
+            sigma = (g["sigma_v"], g["sigma_a"])
+            pw, plans_w, slots_w = self._prepared(win, w0)
+            pl, plans_l, slots_l = self._prepared(lose, w0)
+            loss, st = S.flow_dpo_loss(
+                self.rt,
+                self.model,
+                (pw, pl),
+                (plans_w[gi], plans_l[gi]),
+                (
+                    None if slots_w is None else slots_w[gi],
+                    None if slots_l is None else slots_l[gi],
+                ),
+                sigma,
+                gen,
+                beta=float(self.params["dpo_beta"]),
+                audio_weight=self.gates.audio_weight,
+                disabled=lambda: M.lora_disabled(self.model),
+            )
+            return (
+                loss,
+                st,
+                {"sample": pw.name, "rejected": pl.name, "w0": w0, "gi": gi},
+            )
+        si, w0, gi = self._draw()
+        g = self.grid[gi]
+        prep, plans, slots = self._prepared(si, w0)
+        loss, st = S.flow_loss(
+            self.rt,
+            self.model,
+            prep,
+            plans[gi],
+            None if slots is None else slots[gi],
+            (g["sigma_v"], g["sigma_a"]),
+            gen,
+            self.gates.audio_weight,
+        )
+        return loss, st, {"sample": prep.name, "w0": w0, "gi": gi}
+
+    def one_step(self) -> dict[str, Any]:
+        """One optimizer step; returns its record."""
+        torch = self.rt.torch
         gen = torch.Generator(device=self.rt.device).manual_seed(
             int(self.params["seed"]) * 1000 + self.step
         )
         started = time.time()
-        g = self.grid[gi]
         with self.rt.set_forward_context(current_timestep=0, attn_metadata=None):
-            loss, st = S.flow_loss(
-                self.rt,
-                self.model,
-                prep,
-                plans[gi],
-                None if slots is None else slots[gi],
-                (g["sigma_v"], g["sigma_a"]),
-                gen,
-                self.gates.audio_weight,
-            )
+            loss, st, drawn = self._forward(gen)
             loss.backward()
+        rebuilds = self.rebuilds
+        gi = int(drawn["gi"])
+        g = self.grid[gi]
         gnorm = float(torch.nn.utils.clip_grad_norm_(self.lora, self.gates.grad_clip))
         value = float(loss.detach())
         finite = math.isfinite(value) and math.isfinite(gnorm)
@@ -278,9 +338,7 @@ class Trainer:
         torch.cuda.synchronize()
         rec = {
             "step": self.step,
-            "sample": prep.name,
-            "w0": w0,
-            "gi": gi,
+            **drawn,
             "u": round(g["u"], 4),
             "loss": value,
             **st,
@@ -423,4 +481,32 @@ class Trainer:
         return out
 
 
-__all__ = ["COMPLETE", "DIVERGED", "PAUSED", "VOID", "Gates", "Hooks", "Trainer"]
+def preference_pairs(samples: Sequence[Mapping[str, Any]]) -> list[tuple[int, int]]:
+    """(preferred, rejected) sample indices from the samples' ``preference`` marks; every pair needs both sides."""
+    sides: dict[str, dict[str, int]] = {}
+    for i, item in enumerate(samples):
+        mark = item["meta"].get("preference")
+        if mark:
+            sides.setdefault(str(mark["pair"]), {})[str(mark["side"])] = i
+    pairs = [
+        (v["win"], v["lose"])
+        for _, v in sorted(sides.items())
+        if set(v) == {"win", "lose"}
+    ]
+    if not pairs or len(pairs) != len(sides):
+        raise ValueError(
+            "flow_dpo needs preference pairs: every pair id must have exactly one win and one lose sample"
+        )
+    return pairs
+
+
+__all__ = [
+    "COMPLETE",
+    "DIVERGED",
+    "PAUSED",
+    "VOID",
+    "Gates",
+    "Hooks",
+    "Trainer",
+    "preference_pairs",
+]

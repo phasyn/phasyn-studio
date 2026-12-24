@@ -3,10 +3,9 @@
 The audio timeline is taken from container metadata, not from the raw PCM
 length: the stream ``start_time`` already includes the encoder priming that
 the container tells players to skip (MP4 edit list / Matroska CodecDelay ->
-``skip_samples``), and the end is the last packet's ``pts + duration`` (MP4
-truncates the final AAC packet to the real sample count through the edit list;
-Matroska cannot signal the tail padding, so it remains visible there and is
-reported).  Video must sit on the constant-frame-rate grid ``start + i/fps``
+``skip_samples``), and the end excludes any ``discard_padding`` samples on
+the final packet. A shortened packet with no side data already ends at the
+intended sample. Video must sit on the constant-frame-rate grid ``start + i/fps``
 within one container tick, which also proves there is no accumulated drift.
 """
 
@@ -14,11 +13,12 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
+from ._packets import SCAN_ENTRIES, compact_packet
 from .errors import MediaError
 from .limits import DEFAULT_LIMITS, MediaLimits
 from .probe import _float, _int, _rate, _tag, run_ffprobe_json
@@ -30,7 +30,7 @@ class _PacketAcc:
     count: int = 0
     first_pts: int | None = None
     min_pts: int | None = None
-    end_ts: int | None = None
+    end_ts: int | Fraction | None = None
     last_dts: int | None = None
     last_pts: int | None = None
     dts_increasing: bool = True
@@ -113,14 +113,42 @@ class FileTimeline:
         return [s for s in self.streams if s.codec_type == codec_type]
 
 
+def audio_samples(timeline: FileTimeline, rate: int) -> int | None:
+    """First audio stream's presentation length on the requested sample grid."""
+    audio = timeline.of_type("audio")
+    if not audio or audio[0].packets <= 0:
+        return None
+    stream = audio[0]
+    return round((stream.end_seconds - stream.start_seconds) * rate)
+
+
+def _audio_clocks(streams: Sequence[Mapping[str, Any]]) -> dict[int, Fraction]:
+    clocks = {}
+    for stream in streams:
+        if stream.get("codec_type") != "audio":
+            continue
+        index = _int(stream.get("index"))
+        tb = _rate(stream.get("time_base"))
+        rate = _int(stream.get("sample_rate"))
+        if index is not None and tb and rate and rate > 0:
+            clocks[index] = tb * rate
+    return clocks
+
+
 class _PacketParser:
     """Incremental parser of ``ffprobe -show_entries packet=... -of compact`` lines."""
 
     def __init__(
-        self, *, max_packets: int, max_bytes: int, video_pts: dict[int, list[int]]
+        self,
+        *,
+        max_packets: int,
+        max_bytes: int,
+        video_pts: dict[int, list[int]],
+        audio_clocks: dict[int, Fraction],
     ) -> None:
         self.accs: dict[int, _PacketAcc] = {}
         self._video_pts = video_pts
+        self._audio_clocks = audio_clocks
         self._max_packets = max_packets
         self._max_bytes = max_bytes
         self._total = 0
@@ -144,24 +172,17 @@ class _PacketParser:
         return self.accs
 
     def _line(self, raw: bytes) -> None:
-        raw = raw.strip()
-        if not raw:
+        packet = compact_packet(raw.decode("ascii", errors="replace"))
+        if packet is None:
             return
-        fields = _packet_fields(raw)
-        index = _int(fields.get("stream_index"))
-        if index is None:
-            return
+        index = packet.stream_index
         self._total += 1
         if self._total > self._max_packets:
             raise MediaError(
                 "RESOURCE_EXHAUSTED", f"packet 數量超過掃描上限 {self._max_packets}"
             )
         acc = self.accs.setdefault(index, _PacketAcc())
-        pts, dts, duration = (
-            _int(fields.get("pts")),
-            _int(fields.get("dts")),
-            _int(fields.get("duration")),
-        )
+        pts, dts = packet.pts, packet.dts
         acc.count += 1
         if pts is None or dts is None:
             acc.missing += 1
@@ -169,7 +190,7 @@ class _PacketParser:
         if acc.first_pts is None:
             acc.first_pts = pts
         acc.min_pts = pts if acc.min_pts is None else min(acc.min_pts, pts)
-        end = pts + max(duration or 0, 0)
+        end = packet.end_ticks(self._audio_clocks.get(index))
         acc.end_ts = end if acc.end_ts is None else max(acc.end_ts, end)
         if acc.last_dts is not None and dts <= acc.last_dts:
             acc.dts_increasing = False
@@ -235,6 +256,7 @@ def scan_timeline(
         max_packets=limits.max_scan_packets,
         max_bytes=limits.max_tool_output_bytes,
         video_pts=video_pts,
+        audio_clocks=_audio_clocks(streams_doc),
     )
     result = run_tool(
         [
@@ -248,7 +270,7 @@ def scan_timeline(
             limits.format_whitelist,
             *limits.decoder_flags,
             "-show_entries",
-            "packet=stream_index,pts,dts,duration",
+            SCAN_ENTRIES,
             "-of",
             "compact=p=0:nk=0",
             url,
@@ -391,12 +413,3 @@ def check_video_stream(  # noqa: PLR0913 - Preserve the public keyword signature
         reorder_free=stream.pts_equals_dts and (stream.has_b_frames or 0) == 0,
         stream=stream,
     )
-
-
-def _packet_fields(raw: bytes) -> dict[str, str]:
-    fields: dict[str, str] = {}
-    for part in raw.decode("ascii", errors="replace").split("|"):
-        key, sep, value = part.partition("=")
-        if sep:
-            fields[key] = value
-    return fields

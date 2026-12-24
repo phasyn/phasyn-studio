@@ -4,7 +4,7 @@
     "invoke": {
       "audio_shift": 3.0,
       "seed": 42,
-      "steps": 50,
+      "steps": 8,
       "video_shift": 12.0
     },
     "load": {
@@ -26,21 +26,29 @@
       "precision": {
         "compute_dtype": "native",
         "quantization": {
-          "scheme": "none"
+          "excluded_modules": [
+            "adaln_proj"
+          ],
+          "scheme": "fp8_e4m3"
         }
       },
       "provider_options": {
         "adaln": {
+          "cache_ref": "h3-fl2va-pdd8",
           "host_cache_bytes": 8589934592,
-          "mode": "online"
+          "mode": "fixed"
         },
         "attention": {
           "provider": "auto_exact",
           "reject_quadratic_materialization": true
         },
-        "bounded_fp8_load": false,
-        "lora": null,
-        "mode": "exact",
+        "bounded_fp8_load": true,
+        "lora": {
+          "manifest_path": "pai-h3-fl2va-acc8.json",
+          "scale": 1.0
+        },
+        "mode": "approximate",
+        "shared_from": null,
         "variant": "fl2va"
       }
     },
@@ -119,6 +127,13 @@
       "required": false,
       "transport": "file",
       "type_id": "h3.references.video.v1"
+    },
+    {
+      "description": "同一組首尾原畫的分鏡引導。與 board_strength 一起使用。",
+      "name": "motion_guide",
+      "required": false,
+      "transport": "file",
+      "type_id": "h3.motion-guide.v1"
     },
     {
       "description": "聲音參考 latent（h3.audio_encode）；素材帶聲音（參考聲音或影片原聲）時必填",
@@ -336,6 +351,12 @@
         "exclusiveMinimum": 0,
         "type": "number"
       },
+      "board_strength": {
+        "description": "分鏡動作引導強度。需接 motion_guide，限定雙原畫短鏡、8 步。未接時不填。",
+        "exclusiveMinimum": 0,
+        "maximum": 1,
+        "type": "number"
+      },
       "compile": {
         "additionalProperties": false,
         "description": "Explicitly compile the native H3 MLP gate with Inductor. Approximate/experimental profiles only. Specializes real inputs within this component process.",
@@ -401,6 +422,21 @@
             "max_reuse_steps"
           ]
         },
+        "type": "object"
+      },
+      "ext_attn": {
+        "const": false,
+        "description": "符合條件的 FP8 PAI 8 步預設使用內建逐頭稀疏注意力。設為 false 使用密集注意力。",
+        "type": "boolean"
+      },
+      "lora_scales": {
+        "additionalProperties": {
+          "maximum": 4,
+          "minimum": 0,
+          "type": "number"
+        },
+        "description": "這次呼叫的 LoRA 強度（lora_id → 強度；沒列的照元件設定）：不重新載入 DiT；0＝不套用該 LoRA；加速 LoRA 與 AdaLN 快取內含的 LoRA 不能改",
+        "maxProperties": 8,
         "type": "object"
       },
       "nag_alpha": {
@@ -478,6 +514,12 @@
             "exclusiveMinimum": 0,
             "type": "number"
           },
+          "board_strength": {
+            "description": "分鏡動作引導強度。需接 motion_guide，限定雙原畫短鏡、8 步。未接時不填。",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "type": "number"
+          },
           "compile": {
             "additionalProperties": false,
             "description": "Explicitly compile the native H3 MLP gate with Inductor. Approximate/experimental profiles only. Specializes real inputs within this component process.",
@@ -543,6 +585,21 @@
                 "max_reuse_steps"
               ]
             },
+            "type": "object"
+          },
+          "ext_attn": {
+            "const": false,
+            "description": "符合條件的 FP8 PAI 8 步預設使用內建逐頭稀疏注意力。設為 false 使用密集注意力。",
+            "type": "boolean"
+          },
+          "lora_scales": {
+            "additionalProperties": {
+              "maximum": 4,
+              "minimum": 0,
+              "type": "number"
+            },
+            "description": "這次呼叫的 LoRA 強度（lora_id → 強度；沒列的照元件設定）：不重新載入 DiT；0＝不套用該 LoRA；加速 LoRA 與 AdaLN 快取內含的 LoRA 不能改",
+            "maxProperties": 8,
             "type": "object"
           },
           "nag_alpha": {

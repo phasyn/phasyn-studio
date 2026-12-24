@@ -6,6 +6,7 @@ from itertools import pairwise
 from typing import Any
 
 from phasyn_components.errors import ComponentError
+from phasyn_components.previs import image_sources, validate_blocking
 
 
 def _crosses_target(keys: list[dict[str, Any]]) -> bool:
@@ -52,20 +53,15 @@ def validate_previs(project: dict[str, Any]) -> None:
                 details=details,
             )
         ids: set[str] = set()
+        validate_blocking(scene, shot["shot_id"])
+        sources = image_sources(scene, shot["shot_id"])
         tracks = [scene["camera"], scene.get("lens_keys", ())]
         for layer in scene["layers"]:
-            item = layer["item_id"]
-            if layer["id"] in ids or (layer["kind"] == "image") != (item is not None):
+            if layer["id"] in ids:
                 raise ComponentError(
                     "INVALID_ARGUMENT",
                     "預演圖層的識別或素材設定無效。",
                     details=details,
-                )
-            if item is not None and item not in images:
-                raise ComponentError(
-                    "INVALID_ARGUMENT",
-                    "找不到預演使用的素材圖。",
-                    details={**details, "item_id": item},
                 )
             ids.add(layer["id"])
             tracks.extend((layer["keys"], layer.get("rig_keys", ())))
@@ -73,6 +69,12 @@ def validate_previs(project: dict[str, Any]) -> None:
                 raise ComponentError(
                     "INVALID_ARGUMENT", "姿勢關鍵格只能用於立體人偶。", details=details
                 )
+        if missing := sources - images:
+            raise ComponentError(
+                "INVALID_ARGUMENT",
+                "找不到預演使用的素材圖。",
+                details={**details, "item_id": min(missing)},
+            )
         for track in tracks:
             if any(a["frame"] >= b["frame"] for a, b in pairwise(track)):
                 raise ComponentError(

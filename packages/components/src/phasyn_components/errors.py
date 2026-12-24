@@ -167,6 +167,15 @@ ERROR_CODES: Mapping[str, ErrorCode] = _codes(
         "An input exceeds a semantic limit (frames, pixels, characters...).",
     ),
     (
+        "FACE_KEEP_UNSUITABLE",
+        422,
+        "client",
+        (
+            "Face-keep restore refused the take: it needs a single-character shot with a large enough face; "
+            "details.reason is multiple_characters, face_missing or face_too_small."
+        ),
+    ),
+    (
         "STUDIO_TIMELINE_REJECTED",
         422,
         "client",

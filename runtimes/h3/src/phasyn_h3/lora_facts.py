@@ -45,6 +45,38 @@ def _packaged(manifest: dict[str, Any]) -> dict[str, Any] | None:
     return dict(packaged)
 
 
+def matches_pai8_contract(plan: Mapping[str, Any], variant: str) -> bool:
+    """Match the verified accelerator and effective schedule, independent of style LoRAs."""
+    accelerators = [
+        binding
+        for binding in plan.get("loras") or []
+        if lora_role(binding["manifest"]) == "acceleration"
+    ]
+    if len(accelerators) != 1:
+        return False
+    binding = accelerators[0]
+    identifier = f"pai-h3-{variant}-acc8"
+    manifest = binding["manifest"]
+    if (
+        binding.get("lora_id") != identifier
+        or binding.get("scale") != 1.0
+        or manifest.get("lora_id") != identifier
+        or manifest.get("status") != "verified"
+    ):
+        return False
+    # lora_binding changes only the manifest status once the weight file has been checked.
+    packaged = _packaged({**manifest, "status": "registered"})
+    if packaged is None:
+        return False
+    schedule = plan["schedule"]
+    contract = packaged["sampling_contract"]
+    return (
+        schedule.get("planned_updates") in contract["steps"]
+        and schedule.get("video_shift") == contract["video_shift"]
+        and schedule.get("audio_shift") == contract["audio_shift"]
+    )
+
+
 def pai_compatibility(key: str, manifest: dict[str, Any]) -> dict[str, Any] | None:
     """Publish weight and sampling identity only for an exact packaged contract."""
     packaged = _packaged(manifest)

@@ -16,6 +16,7 @@ from .geometry import (
     RUNTIME_BOUNDS,
     align_up,
     build_geometry,
+    has_keyframe_pair,
     latent_frame_rows,
     reference_image_short_edge,
     token_counts,
@@ -179,6 +180,7 @@ class H3Adapter:
             else constants.LATENT_WIRE_DTYPE
         )
         geometry, _ = build_geometry(
+            keyframe_pair=has_keyframe_pair(request),
             requested_seconds=output["requested_seconds"],
             width=output["width"],
             height=output["height"],

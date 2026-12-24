@@ -211,6 +211,14 @@ async def _with_audio(
     return {**asset, **fields, "has_audio": info["has_audio"]}
 
 
+async def _held_run(ctl: Controller, holds: ExitStack, rid: str) -> dict[str, Any]:
+    holds.enter_context(ctl.purge.hold_for_attach(rid))
+    run = await asyncio.to_thread(ctl.runs.read, rid)
+    if run.get("state") != "succeeded":
+        raise ComponentError("INVALID_ARGUMENT", "候選片段尚未完成")
+    return run
+
+
 async def _apply_media_commands(
     ctl: Controller, pid: str, body: Any, client: str
 ) -> dict[str, Any]:
@@ -247,16 +255,17 @@ async def _apply_media_commands(
     assets: dict[tuple[str, ...], dict[str, Any]] = {}
     with ExitStack() as holds:
         await _library_audio_facts(ctl, pid, body, assets, holds)
+        # Adjacent drawings often come from a single immutable, completed run.
+        # Reuse one held record, but validate and pin every requested output.
+        run: dict[str, Any] | None = None
         for rid, key, op in keys:
             if not rid or not key:
                 raise ComponentError("INVALID_ARGUMENT", "選擇執行結果時需要輸出名稱")
             cache_key = (rid, key, op)
             if cache_key in assets:
                 continue
-            holds.enter_context(ctl.purge.hold_for_attach(rid))
-            run = await asyncio.to_thread(ctl.runs.read, rid)
-            if run.get("state") != "succeeded":
-                raise ComponentError("INVALID_ARGUMENT", "候選片段尚未完成")
+            if run is None or run["run_id"] != rid:
+                run = await _held_run(ctl, holds, rid)
             if op == "caption":
                 output = transcript_output(run, key)
                 holds.enter_context(hold_media_files(ctl, {file_key(output[1])}))

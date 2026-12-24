@@ -102,7 +102,7 @@ export function layoutCandidates(library: readonly StudioLibraryItem[], clips: r
  */
 export const NEEDED_LAYOUT_CLIPS: readonly { shotSize: LayoutShotSize; action: LayoutAction; cast: 1 | 2; staging: string }[] = [
   { shotSize: "wide", action: "faceoff", cast: 2, staging: "two fighters in three-quarter back view and profile, turned toward each other across the depth of the frame" },
-  { shotSize: "medium", action: "charge", cast: 2, staging: "over-the-shoulder from behind the defender; the attacker runs in from the deep background at the defender" },
+  { shotSize: "medium", action: "charge", cast: 2, staging: "low angle from beside the defender, both heads in profile; the attacker runs in from the deep background at the defender, eyes on the defender" },
   { shotSize: "close", action: "clash", cast: 2, staging: "close shot at the point of contact, both heads in profile, blades or fists meeting between them" },
   { shotSize: "medium", action: "clash", cast: 2, staging: "low angle, both in profile at mid depth, exchanging blows across the frame diagonal" },
   { shotSize: "wide", action: "chase", cast: 2, staging: "high angle following both along a street or rooftop, the pursuer behind the target" },

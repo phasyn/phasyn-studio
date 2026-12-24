@@ -6,6 +6,7 @@
 // 移除只改專案文件、不刪除檔案：已渲染的 take（記著自己送出的檔案）、run 紀錄與其他專案照常使用那個檔案。
 import type { Asset, StudioExport, StudioLibraryItem, StudioProject, StudioShot, StudioTake } from "@/api/generated/contracts";
 import { firstFrameItemId } from "./continuity";
+import { sourceIds } from "./drawings";
 import { t } from "@/i18n";
 
 /** 素材的一個使用處；index＝影片鏡頭（或 Image Studio 圖片）在清單中的位置（從 0 起）。 */
@@ -70,8 +71,8 @@ export function libraryUses(project: StudioProject, swapSourceId: string | null 
     const aliases = new Map<string, string[]>();
     for (const ref of shot.references ?? []) aliases.set(ref.item_id, [...(aliases.get(ref.item_id) ?? []), `@${ref.alias}`]);
     for (const [itemId, list] of aliases) add(itemId, { kind: "reference", shotId: shot.shot_id, index, title: shot.title, aliases: list });
-    for (const itemId of new Set(shot.previs?.layers.map((layer) => layer.item_id))) {
-      if ((itemId != null && itemId !== "")) add(itemId, { kind: "previs", shotId: shot.shot_id, index, title: shot.title });
+    for (const itemId of sourceIds(shot.previs)) {
+      add(itemId, { kind: "previs", shotId: shot.shot_id, index, title: shot.title });
     }
     const frame = firstFrameItemId(shot);
     if (frame !== null) add(frame, { kind: "first_frame", shotId: shot.shot_id, index, title: shot.title });

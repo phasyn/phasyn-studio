@@ -12,13 +12,17 @@ import { findStage, type ProfileFit, type StageFit } from "./wire";
 /**
  * exact = fitted for this setup; similar = another setup of the same component on the same Node and device, borrowed
  * as an approximation (setup_differs: the current setup is known and has no profile; setup_unknown: the current setup
- * is not known and several were recorded, so the newest is used).
+ * is not known and several were recorded, so the newest is used; borrowed: this component has no record at all, so
+ * the record of another component of the same provider on this Node, or of this component on another Node, is used
+ * and the estimate says 「借用」).
  */
-export type ProfileMatch = { kind: "exact"; profile: ProfileFit } | { kind: "similar"; profile: ProfileFit; reason: "setup_differs" | "setup_unknown" } | { kind: "none" };
+export type ProfileMatch = { kind: "exact"; profile: ProfileFit } | { kind: "similar"; profile: ProfileFit; reason: "setup_differs" | "setup_unknown" | "borrowed" } | { kind: "none" };
 
 export interface ProfileTarget {
   nodeId: string;
   componentId: string;
+  /** The component's provider; when given, a component without any record borrows one of the same provider. */
+  providerId?: string | null;
   /** The component's device id; null／undefined = unknown (any device matches). */
   deviceId?: string | null;
   /** sha256 of the loaded component's effective load settings; unknown → only a sole setup counts as exact. */
@@ -40,14 +44,18 @@ const newest = (fits: readonly ProfileFit[]) => [...fits].sort((a, b) => updated
 
 /**
  * The profile fitted for this exact setup; otherwise the newest profile of another setup of the same component on the
- * same Node (and device when known), as an approximation; otherwise none. Profiles without a warm call are skipped.
+ * same Node (and device when known), as an approximation; otherwise a borrowed record (borrowedProfile); otherwise
+ * none. Profiles without a warm call are skipped.
  */
 export function selectProfile(fits: readonly ProfileFit[], target: ProfileTarget): ProfileMatch {
   const same = fits.filter(
     (fit) => fit.samples > 0 && fit.nodeId === target.nodeId && fit.componentId === target.componentId && (target.deviceId == null || fit.deviceId == null || fit.deviceId === target.deviceId),
   );
   const borrowed = newest(same);
-  if (!borrowed) return { kind: "none" };
+  if (!borrowed) {
+    const other = borrowedProfile(fits, target);
+    return other ? { kind: "similar", profile: other, reason: "borrowed" } : { kind: "none" };
+  }
   const revisionMatches = (fit: ProfileFit) => target.sourceRevision == null || fit.sourceRevision == null || fit.sourceRevision === target.sourceRevision;
   if (target.loadDigest != null) {
     const exact = newest(same.filter((fit) => fit.loadDigest === target.loadDigest && revisionMatches(fit)));
@@ -55,6 +63,23 @@ export function selectProfile(fits: readonly ProfileFit[], target: ProfileTarget
   }
   if (same.length === 1) return revisionMatches(borrowed) ? { kind: "exact", profile: borrowed } : { kind: "similar", profile: borrowed, reason: "setup_differs" };
   return { kind: "similar", profile: borrowed, reason: "setup_unknown" };
+}
+
+/**
+ * A record for a component that has none (a new route, a new instance): the newest of another component of the same
+ * provider on the same Node and device (any device of the Node when it is unknown), else the newest of the same
+ * component on another Node. Another provider never stands in: its work is different.
+ */
+function borrowedProfile(fits: readonly ProfileFit[], target: ProfileTarget): ProfileFit | undefined {
+  const recorded = fits.filter((fit) => fit.samples > 0);
+  const provider = target.providerId;
+  if (provider != null && provider !== "") {
+    const sameProvider = recorded.filter((fit) => fit.providerId === provider && fit.nodeId === target.nodeId);
+    // Another card of the same Node is a different speed: with a known device only that device counts
+    const found = newest(target.deviceId == null ? sameProvider : sameProvider.filter((fit) => fit.deviceId === target.deviceId));
+    if (found) return found;
+  }
+  return newest(recorded.filter((fit) => fit.componentId === target.componentId && (provider == null || provider === "" || fit.providerId === provider)));
 }
 
 export interface Quantiles {
@@ -81,7 +106,7 @@ export interface EstimateStep {
 
 export type EstimateNote =
   | { code: "NO_PROFILE"; stepId: string }
-  | { code: "SETUP_DIFFERS" | "SETUP_UNKNOWN" | "COLD_FIT"; stepId: string }
+  | { code: "SETUP_DIFFERS" | "SETUP_UNKNOWN" | "BORROWED" | "COLD_FIT"; stepId: string }
   | { code: "STAGE_UNFITTED"; stepId: string; stage: string }
   | { code: "WORK_UNKNOWN"; stepId: string; stage: string }
   | { code: "OVERHEAD_UNKNOWN" | "LOAD_UNKNOWN" | "COLD_UNKNOWN"; stepId: string };
@@ -175,7 +200,7 @@ export function estimateStep(step: EstimateStep): { estimate: StepEstimate; risk
   }
   const match = step.profile;
   const fit = match.profile;
-  if (match.kind === "similar") notes.push({ code: match.reason === "setup_unknown" ? "SETUP_UNKNOWN" : "SETUP_DIFFERS", stepId: step.stepId });
+  if (match.kind === "similar") notes.push({ code: match.reason === "borrowed" ? "BORROWED" : match.reason === "setup_unknown" ? "SETUP_UNKNOWN" : "SETUP_DIFFERS", stepId: step.stepId });
   // A fit from cold calls only (no warm call yet) is an approximation: the wide band, and no separate cold extra
   if (fit.coldFit) notes.push({ code: "COLD_FIT", stepId: step.stepId });
   const approximate = match.kind === "similar" || fit.coldFit;

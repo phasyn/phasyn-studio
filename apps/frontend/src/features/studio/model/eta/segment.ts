@@ -82,6 +82,8 @@ export interface SegmentEta {
   samples?: number;
   /** Memory risk of this segment's size; absent when none is known. */
   risk?: EtaRisk;
+  /** Some step has no record of its own and uses another component's (or Node's): the estimate says 「借用」. */
+  borrowed?: boolean;
   /** Typical (p50) seconds of each route step the estimate knows, by route step id (for converging while it runs). */
   steps?: Readonly<Record<string, number>>;
   /** Route step ids on the longest chain, in execution order (parallel branches take the longest). */
@@ -114,6 +116,8 @@ export interface PlanEta {
   samples: number | null;
   /** The worst memory risk of any segment; null = none. */
   risk: EtaRisk | null;
+  /** Some segment borrows another component's record (「借用」). */
+  borrowed: boolean;
 }
 
 type PlanBasis = Exclude<EtaBasis, "unknown" | "partial">;
@@ -146,6 +150,7 @@ export function planEta(results: readonly (SegmentEta | null)[]): PlanEta | null
     longestSeconds: Math.max(...seconds),
     samples: samples.every((value): value is number => value !== undefined) ? Math.min(...samples) : null,
     risk: estimates.reduce<EtaRisk | null>((worst, item) => worseRisk(worst, item.risk), null),
+    borrowed: estimates.some((item) => item.borrowed === true),
   };
 }
 

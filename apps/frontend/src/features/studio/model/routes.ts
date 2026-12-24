@@ -6,7 +6,7 @@ import { componentAvailability, indexCatalog, type CatalogIndex } from "@/api/ca
 import type { Catalog, ComponentDescriptor, StudioProject } from "@/api/generated/contracts";
 import type { WirePipeline, WireStep } from "@/api/types";
 import { placeLabel } from "@/lib/deviceTag";
-import { acceptedSteps, describeConflicts, samplingConflicts } from "@/lib/ditSampling";
+import { acceptedSteps, describeConflicts, isH3Experiment, isPai8Dit, samplingConflicts } from "@/lib/ditSampling";
 import { componentVariant, VARIANT_FL2VA, VARIANT_REF2VA } from "@/lib/h3Variant";
 import { isRecord } from "@/lib/json";
 import { t, tServer } from "@/i18n";
@@ -280,6 +280,7 @@ function finalOutput(pipeline: WirePipeline, steps: readonly RouteStep[]): Studi
 
 /** 單一元件組合 → Studio 路由；不符合 Studio 條件（prompt 輸入、成片輸出）時為 null。 */
 export function deriveRoute(pipeline: WirePipeline, index: CatalogIndex): StudioRoute | null {
+  if (pipeline.inputs.some(port => port.type_id === "media.previs-frames.v1")) return null;
   const prompts = pipeline.inputs.filter((port) => port.type_id === PROMPT_TYPE);
   const prompt = prompts.length === 1 ? prompts[0] : undefined;
   if (!prompt) return null;
@@ -499,14 +500,35 @@ export function takeRouteSummary(routes: readonly StudioRoute[], take: { route: 
   };
 }
 
-/**
- * 沒有指定時挑哪個元件組合當預設：文字生成優先，因為新鏡頭還沒有參考素材，也不是接續前一個鏡頭；同用途內非實驗、
- * 就緒的優先。參考生成需要參考素材、首幀需要首幀接續、表演與音訊驅動需要驅動素材，排在後面；剪輯工具用的路線最後。
- */
-const PURPOSE_RANK: Record<RoutePurpose, number> = { text: 0, reference: 1, "first-frame": 2, performance: 3, audio: 3, extend: 4, retouch: 4, control: 4 };
+/** Automatic choices must deliver both tracks from the same native H3 pass. Explicit routes remain in the catalog. */
+export function isDefaultVideoRoute(route: StudioRoute): boolean {
+  if (route.family !== "h3" || !route.ready || route.experimental || isH3Experiment(route.id, route.pipeline.label)) return false;
+  const dits = route.steps.filter(({ providerId }) => providerId === PROVIDER.dit);
+  const dit = dits[0];
+  if (dits.length !== 1 || !dit?.slot.component || route.referenceHint !== null || dit.step.inputs["init_latent"] || dit.step.inputs["nag_conditioning"]) return false;
+  if (!isPai8Dit(dit.slot.component, TASK_VARIANT[route.capability], dit.step.parameters)) return false;
+  const te = route.steps.find(({ providerId }) => providerId === PROVIDER.te);
+  const conditioning = dit.step.inputs["conditioning"];
+  if (!te || !conditioning || !("from_step" in conditioning) || conditioning.from_step !== te.step.step_id || conditioning.output !== "conditioning") return false;
+  if (feedingInput(route.pipeline, te.step, "prompt", PROMPT_TYPE) !== route.promptInput) return false;
+  const mux = route.steps.find(({ step }) => step.step_id === route.final.from_step);
+  if (mux?.providerId !== "media.mux" || route.final.output !== "asset") return false;
+  return (["video", "audio"] as const).every((track) => {
+    const input = mux.step.inputs[track];
+    if (!input || !("from_step" in input) || input.output !== (track === "video" ? "asset" : "audio")) return false;
+    const decoder = route.steps.find(({ step }) => step.step_id === input.from_step);
+    if (decoder?.providerId !== `h3.${track}_decode`) return false;
+    const latent = decoder.step.inputs["latent"];
+    return latent !== undefined && "from_step" in latent && latent.from_step === dit.step.step_id && latent.output === `${track}_latent`;
+  });
+}
+
+/** New shots normally have no references or first frame. Prefer the standard local pipeline within each task. */
+const TASK_RANK: Record<RouteTask, number> = { t2va: 0, ref2va: 1, fl2va: 2 };
 
 export function pickDefaultRoute(routes: readonly StudioRoute[]): StudioRoute | undefined {
-  return [...routes].sort((a, b) => PURPOSE_RANK[a.purpose] - PURPOSE_RANK[b.purpose] || Number(a.experimental) - Number(b.experimental) || Number(b.ready) - Number(a.ready))[0];
+  const rank = (route: StudioRoute) => TASK_RANK[route.capability] * 2 + Number(route.id !== `${route.capability}-local`);
+  return routes.filter(isDefaultVideoRoute).sort((a, b) => rank(a) - rank(b))[0];
 }
 
 /** 新鏡頭的路由：專案預設還存在就用它，否則依 pickDefaultRoute；都沒有時保留預設值。 */

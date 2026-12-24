@@ -61,6 +61,6 @@ export {
   type StepEstimate,
 } from "./estimate";
 export { estimateSegment, etaRoute, PROVIDER_STAGES, profileEstimator, segmentRequest, toSegmentEta, type EtaRoute, type EtaRouteStep } from "./profileEstimator";
-export { completionText, formatEtaClock, missingEtaDetail, missingEtaReason, missingEtaText, planEtaText, segmentEtaText, type EtaMissing } from "./display";
+export { BORROWED_DETAIL, completionText, formatEtaClock, missingEtaDetail, missingEtaReason, missingEtaText, planEtaText, segmentEtaText, type EtaMissing } from "./display";
 export { shotEtaInput, shotsEtaInputs, takeEtaInput } from "./studioInputs";
 export { queueCompletion, runRemaining, type BranchEta, type QueueCompletion, type RunRemaining } from "./runRemaining";

@@ -36,7 +36,7 @@ from phasyn_components.settings import normalize_recording
 
 from . import refimage, refshape
 from .recipe.adapter import ref_kv_rules
-from .recipe.adapter.constants import SGLANG_REVISION
+from .recipe.adapter.constants import INSERT_FRAMES, SGLANG_REVISION
 from .recipe.adapter.loras import MAX_STACK
 
 
@@ -579,9 +579,9 @@ INVOKE_PROPS: dict[str, dict[str, Any]] = {
         "height": {"type": "integer", "minimum": 32, "maximum": 4096, "multipleOf": 32},
         "frames": {
             "type": "integer",
-            "minimum": 96,
+            "anyOf": [{"minimum": 96}, {"enum": list(INSERT_FRAMES)}],
             "maximum": 360,
-            "description": "要求影格數（24 fps；實際對齊到 17n+5）",
+            "description": "24 fps，96 至 360 格對齊至 17n+5。指定首尾兩張原畫時可試拍 22、39、56 格短鏡。",
         },
         "phase": {
             "enum": ["all", "prepare", "encode"],
@@ -590,7 +590,7 @@ INVOKE_PROPS: dict[str, dict[str, Any]] = {
         },
         # 實驗參數：只換參考影片前處理的短邊；不填／null／768=官方路徑（見 refshape.py）
         refshape.PARAM: copy.deepcopy(refshape.PARAMETER_SCHEMA),
-        # 參考圖短邊：1024=建議用於短邊 1024 px 以內的參考圖；736／768=更小的選用短邊；不填／null／2048=官方路徑（見 refimage.py）
+        # 參考圖短邊：736=新路由建議值；768／1024=選用；不填／null／2048=官方路徑（見 refimage.py）
         refimage.PARAM: copy.deepcopy(refimage.PARAMETER_SCHEMA),
     },
     "reference": {},
@@ -621,6 +621,12 @@ INVOKE_PROPS: dict[str, dict[str, Any]] = {
         "steps": {"type": "integer", "minimum": 1, "maximum": 200},
         "video_shift": {"type": "number", "exclusiveMinimum": 0},
         "audio_shift": {"type": "number", "exclusiveMinimum": 0},
+        "board_strength": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "description": "分鏡動作引導強度。需接 motion_guide，限定雙原畫短鏡、8 步。未接時不填。",
+        },
         # opt-in refinement from the init_latent input (recipe/runtime/refine.py); both or neither
         "start_step": {
             "type": "integer",
@@ -653,6 +659,19 @@ INVOKE_PROPS: dict[str, dict[str, Any]] = {
             "minimum": 1,
             "maximum": 200,
             "description": "NAG 只在前 N 步開（預設全部步數）；需要接 nag_conditioning",
+        },
+        "ext_attn": {
+            "const": False,
+            "type": "boolean",
+            "description": "符合條件的 FP8 PAI 8 步預設使用內建逐頭稀疏注意力。設為 false 使用密集注意力。",
+        },
+        # strengths of the LoRAs already attached, for this call only (recipe/runtime/lora.py LoraRescaler)
+        "lora_scales": {
+            "type": "object",
+            "maxProperties": 8,
+            "additionalProperties": {"type": "number", "minimum": 0, "maximum": 4},
+            "description": "這次呼叫的 LoRA 強度（lora_id → 強度；沒列的照元件設定）：不重新載入 DiT；"
+            "0\N{FULLWIDTH EQUALS SIGN}不套用該 LoRA；加速 LoRA 與 AdaLN 快取內含的 LoRA 不能改",
         },
     },
     "video_decode": {},
@@ -721,10 +740,7 @@ ROLE_DEFAULTS: dict[str, dict[str, Any]] = {
         "provider_options": {"variant": "fl2va", "mode": "exact"},
         "invoke": {},
     },
-    # The native recipe (the official checkpoint, unquantized, the official 50-step schedule, exact attention and the
-    # online AdaLN): it runs on every supported GPU and needs nothing but the model files. FP8/INT8 quantization,
-    # accelerating LoRAs, the fixed AdaLN sidecar and the approximate fp8_fa_sm120 attention are explicit choices
-    # (the deploy templates and examples/generate_dit_components.py) — a default never lowers precision silently.
+    # Omitted fields in existing components retain the original values.
     "dit": {
         "precision": {"compute_dtype": "native", "quantization": {"scheme": "none"}},
         "offload": {
@@ -780,8 +796,25 @@ def default_settings(
     device_id: str = "GPU-REPLACE",
     resource_group: str = "gpu",
 ) -> dict[str, Any]:
-    """Return the default load, invocation and recording settings."""
+    """Seed a new component without changing how merged_options interprets saved load settings."""
     d = copy.deepcopy(ROLE_DEFAULTS[role])
+    if role == "dit":
+        d["precision"]["quantization"] = {
+            "scheme": "fp8_e4m3",
+            "excluded_modules": ["adaln_proj"],
+        }
+        d["provider_options"].update(
+            shared_from=None,
+            mode="approximate",
+            adaln={
+                "mode": "fixed",
+                "cache_ref": "h3-fl2va-pdd8",
+                "host_cache_bytes": 8 * GIB,
+            },
+            lora={"manifest_path": "pai-h3-fl2va-acc8.json", "scale": 1.0},
+            bounded_fp8_load=True,
+        )
+        d["invoke"]["steps"] = 8
     return {
         "load": {
             "model_path": model_path,

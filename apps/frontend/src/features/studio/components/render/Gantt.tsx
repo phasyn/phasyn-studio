@@ -2,8 +2,11 @@
 // variations run is grouped by branch (a heading per shot, its steps in pipeline order below), so a long run reads as
 // a few short blocks instead of one long list; a step that has not started keeps its row with an empty track. Times
 // use the workspace's format; the exact value, the Node and the step id are in the row's tooltip. A data area: crisp
-// bars, state colours only.
+// bars, state colours only. 依顯示卡 shows the same run with one lane per card and its waits (DeviceGantt.tsx).
+import { useId, useState } from "react";
 import { parseRunStep, type WireRun } from "@/api/types";
+import { Segmented } from "../generation/Segmented";
+import { DeviceGantt } from "./DeviceGantt";
 import { joinInline } from "@/i18n/format";
 import { cn } from "@/lib/cn";
 import { isoToMs } from "@/lib/time";
@@ -91,7 +94,47 @@ function BarRow({ bar, span }: { bar: Bar; span: number }) {
   );
 }
 
-export function Gantt({ run, item, now, lookup }: { run: WireRun; item: QueueItem; now: number | null; lookup: ProviderLookup }) {
+type GanttView = "branch" | "device";
+const VIEW_KEY = "phasyn.studio.gantt.view";
+
+function readView(): GanttView {
+  try {
+    return localStorage.getItem(VIEW_KEY) === "device" ? "device" : "branch";
+  } catch {
+    return "branch";
+  }
+}
+
+/** The tab: by shot (the steps of each branch) or by card (DeviceGantt.tsx); the choice is remembered in the browser. */
+export function Gantt(props: { run: WireRun; item: QueueItem; now: number | null; lookup: ProviderLookup }) {
+  const id = useId();
+  const [view, setView] = useState<GanttView>(readView);
+  const choose = (next: GanttView) => {
+    setView(next);
+    try { localStorage.setItem(VIEW_KEY, next); } catch { /* The choice only lasts this visit. */ }
+  };
+  return (
+    <div className="grid gap-2">
+      <div className="flex justify-end">
+        <Segmented<GanttView>
+          name={`${id}-view`}
+          label={t("時間軸檢視")}
+          value={view}
+          options={[
+            { value: "branch", label: t("依步驟"), title: t("每個鏡頭的步驟，依流程順序") },
+            { value: "device", label: t("依顯示卡"), title: t("每張卡（Node 與裝置）一列：執行與等待分色") },
+          ]}
+          onChange={choose}
+        />
+      </div>
+      <div key={view} className="animate-fade-in">
+        {view === "device" ? <DeviceGantt run={props.run} now={props.now} lookup={props.lookup} stageBar={STAGE_BAR} /> : <BranchGantt {...props} />}
+      </div>
+    </div>
+  );
+}
+
+function BranchGantt({ run, item, now, lookup }: { run: WireRun; item: QueueItem; now: number | null; lookup: ProviderLookup }) {
   const { catalog } = useStudio();
   const origin = isoToMs(run.created_at) ?? 0;
   const end = isoToMs(run.finished_at) ?? now ?? origin;

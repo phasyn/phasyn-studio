@@ -29,6 +29,7 @@ from phasyn_media import composition
 from phasyn_media._options import validate_keywords
 from phasyn_media.composition import plan_composition, source_index
 from phasyn_media.composition_video import source_range
+from phasyn_media.errors import MediaError
 from phasyn_media.limits import DEFAULT_LIMITS
 from phasyn_media.probe import MediaInfo
 from phasyn_media.providers import timeline_export as exporter
@@ -41,6 +42,7 @@ from phasyn_media.seek import (
     seek_text,
     source_timing,
 )
+from phasyn_media.timeline import _PacketParser
 
 
 PARAMS = {"preset": "ultrafast", "crf": 18, "audio_bitrate": 192000}
@@ -661,6 +663,52 @@ def test_timeline_materialization_never_substitutes_proxy_for_original(
     with pytest.raises(ComponentError, match="原始素材"):
         exporter._material(ctx, source)
     fake.resolve_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "duration=496",
+        "duration=1024|discard_padding=528",
+        "duration=1024|side_datum/skip_samples:discard_padding=528",
+    ],
+)
+def test_source_window_and_output_scan_use_the_same_presentation_end(tail: str) -> None:
+    text = (
+        "stream_index=1|pts=-1024|dts=-1024|duration=1024|skip_samples=1024\n"
+        f"stream_index=1|pts=47104|dts=47104|{tail}\n"
+        "stream_index=0|pts=0|dts=0|duration=512"
+    )
+    source = exporter._Packets()
+    source.include_window(text, TIMING, limit=3)
+    assert source.video == [(0, 512)]
+    assert source.audio_end == 47600
+
+    scan = _PacketParser(
+        max_packets=3,
+        max_bytes=len(text),
+        video_pts={0: []},
+        audio_clocks={1: Fraction(1)},
+    )
+    for offset in range(0, len(text), 7):
+        scan.feed(text[offset : offset + 7].encode())
+    streams = scan.finish()
+    assert streams[1].first_pts == -1024
+    assert streams[1].end_ts == source.audio_end
+    assert streams[0].end_ts == 512
+
+
+def test_source_padding_keeps_fractional_ticks_and_probe_limit() -> None:
+    timing = SourceTiming(
+        Fraction(0), None, StreamClock(1, Fraction(1, 1000), 0), 48000
+    )
+    packet = "stream_index=1|pts=980|duration=20|discard_padding=24"
+    source = exporter._Packets()
+    source.include_window(packet, timing, limit=1)
+    assert source.audio_end == Fraction(1999, 2)
+    with pytest.raises(MediaError) as refused:
+        source.include_window(f"{packet}\n{packet}", timing, limit=1)
+    assert refused.value.code == "RESOURCE_EXHAUSTED"
 
 
 class _SourceOptionsRequired(TypedDict):

@@ -39,6 +39,7 @@ from phasyn_components.errors import ComponentError, exception_summary
 from phasyn_components.fs import atomic_write_json
 from phasyn_components.ids import new_id
 from phasyn_components.load_policy import load_policy
+from phasyn_components.output_cache import loaded_identity
 from phasyn_components.recorder import Recorder
 from phasyn_components.settings import SettingsState
 from phasyn_components.timeutil import utc_now
@@ -395,6 +396,10 @@ class ComponentInstance:
                 else {}
             ),
             "facts": facts(d.get("facts")),
+            # What decides the loaded model's numbers, path-free (the Controller's step output cache keys on it)
+            "loaded_identity": loaded_identity(self.load_context)
+            if loaded is not None
+            else None,
         }
 
     def _settings_problem(self, result: DescribeResult) -> dict[str, Any] | None:
@@ -564,11 +569,15 @@ class ComponentInstance:
         async with lock:
             yield
 
-    async def start(self, *, replace_exclusive: bool = False) -> dict[str, Any]:
+    async def start(
+        self, *, replace_exclusive: bool = False, keep_resident: bool = False
+    ) -> dict[str, Any]:
         """Load this component into its configured runtime."""
         async with self._group_scope(), self._control_lock:
             return await self._start_locked(
-                failure_state="stopped", replace_exclusive=replace_exclusive
+                failure_state="stopped",
+                replace_exclusive=replace_exclusive,
+                keep_resident=keep_resident,
             )
 
     async def stop(self) -> dict[str, Any]:
@@ -611,7 +620,9 @@ class ComponentInstance:
             name=name,
         )
 
-    async def restart(self, *, replace_exclusive: bool = False) -> dict[str, Any]:
+    async def restart(
+        self, *, replace_exclusive: bool = False, keep_resident: bool = False
+    ) -> dict[str, Any]:
         """Stop the current instance and start it with the stored settings."""
         async with self._group_scope(), self._control_lock:
             self._ensure_not_deleted()
@@ -627,17 +638,24 @@ class ComponentInstance:
                 )
             if self.process is not None:
                 # Make room (or refuse) before unloading ourselves: the start phase runs in the background.
-                notes = await self._claim_exclusive(replace=replace_exclusive)
+                notes = await self._claim_exclusive(
+                    replace=replace_exclusive, keep_resident=keep_resident
+                )
                 self._begin_stop(restart=True, restart_notes=notes)
                 return await self.descriptor()
             return await self._start_locked(
-                failure_state="error", replace_exclusive=replace_exclusive
+                failure_state="error",
+                replace_exclusive=replace_exclusive,
+                keep_resident=keep_resident,
             )
 
-    async def _claim_exclusive(self, *, replace: bool) -> tuple[str, ...]:
+    async def _claim_exclusive(
+        self, *, replace: bool, keep_resident: bool = False
+    ) -> tuple[str, ...]:
         """(group and control locks held) No other member may hold a model; ``replace`` stops the idle ones.
 
-        Busy members always refuse. Returns notes for the load recording.
+        Busy members always refuse; with ``keep_resident`` a loaded resident member refuses too (nothing is
+        stopped), so only on-demand members are ever replaced. Returns notes for the load recording.
         """
         group = self.exclusive_group
         if group is None:
@@ -651,6 +669,12 @@ class ComponentInstance:
             raise exclusive.busy_error(group, members)
         if not replace:
             raise exclusive.conflict_error(group, members)
+        if keep_resident:
+            residents = [
+                m for m in members if load_policy(m.settings.definition) != "on_demand"
+            ]
+            if residents:
+                raise exclusive.resident_error(group, residents)
         for member in members:
             await member.stop_for_exclusive(group=group, successor=self.component_id)
         stopped = "、".join(member.component_id for member in members)
@@ -710,11 +734,22 @@ class ComponentInstance:
                 details={"pid": self.process.pid},
             )
 
+    def _take_group(self, group: str, holder_name: str) -> str | None:
+        """Take the group for a load; the holder's name when it is busy.
+
+        At start-up the group belongs to its autostart components until they have loaded ("autostart").
+        """
+        reserved = self.service.boot_reserved.get(group)
+        if reserved and self.component_id not in reserved:
+            return "autostart"
+        return self.service.locks.try_acquire(group, holder_name)
+
     async def _start_locked(
         self,
         *,
         failure_state: ComponentState,
         replace_exclusive: bool = False,
+        keep_resident: bool = False,
         background: bool = False,
         notes: tuple[str, ...] = (),
     ) -> dict[str, Any]:
@@ -743,7 +778,9 @@ class ComponentInstance:
             err = ComponentError.from_dict(problem, status=422)
             raise self._fail_start(err, failure_state) if background else err
         try:
-            notes += await self._claim_exclusive(replace=replace_exclusive)
+            notes += await self._claim_exclusive(
+                replace=replace_exclusive, keep_resident=keep_resident
+            )
         except ComponentError as err:
             if background:
                 self._fail_start(err, failure_state)
@@ -755,7 +792,7 @@ class ComponentInstance:
         device = dict(settings["load"]["device"])
         group = str(device["resource_group"])
         holder_name = f"{self.component_id}:load"
-        holder = svc.locks.try_acquire(group, holder_name)
+        holder = self._take_group(group, holder_name)
         if holder is not None:
             raise self._fail_start(
                 ComponentError(

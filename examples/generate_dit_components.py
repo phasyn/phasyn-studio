@@ -197,6 +197,33 @@ def dumps(doc: Mapping[str, Any]) -> str:
     return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
 
 
+def storyboard_batch(
+    *, model_path: str, device_id: str, resource_group: str, runtime_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A separate short-shot lane, keeping ordinary components and saved pipelines intact."""
+    dit = definition(
+        "fl2va",
+        "fp8",
+        "pai8",
+        model_path=model_path,
+        device_id=device_id,
+        resource_group=resource_group,
+        runtime_id=runtime_id,
+    )
+    source_id = dit["component_id"]
+    dit["component_id"] = f"{source_id}-board"
+    dit["label"] = "H3 DiT FL2VA・FP8・PAI 8 步・分鏡連拍（常駐 21 層）"
+    dit["settings"]["load"]["offload"].update(resident_layers=21, max_pinned_bytes=10 * GIB, after_use="device")
+    path = REPO / "examples" / "pipelines" / "previs-fl2va-local.json"
+    pipe = json.loads(path.read_text(encoding="utf-8"))
+    (step,) = (s for s in pipe["steps"] if s["step_id"] == "dit")
+    if step["component_id"] != source_id:
+        raise ValueError("Unexpected DiT in the local storyboard template")
+    step["component_id"] = dit["component_id"]
+    pipe.update(pipeline_id="previs-fl2va-batch", label="Storyboard batch · H3 · 24 fps · PAI 8")
+    return dit, pipe
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, required=True, help="directory for the generated JSON files")
@@ -210,14 +237,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="AdaLN sidecar name pattern for every PAI DiT (default: h3-{variant}-pdd8)",
     )
-    parser.add_argument("--variant", nargs="+", choices=VARIANTS, default=list(VARIANTS))
-    parser.add_argument("--precision", nargs="+", choices=PRECISIONS, default=list(PRECISIONS))
-    parser.add_argument("--acceleration", nargs="+", choices=ACCELERATIONS, default=list(ACCELERATIONS))
+    parser.add_argument("--variant", nargs="+", choices=VARIANTS)
+    parser.add_argument("--precision", nargs="+", choices=PRECISIONS)
+    parser.add_argument("--acceleration", nargs="+", choices=ACCELERATIONS)
+    parser.add_argument(
+        "--storyboard-batch",
+        action="store_true",
+        help="write only the separate FL2VA FP8 PAI8 short-shot DiT and its paired storyboard pipeline",
+    )
     args = parser.parse_args(argv)
+    if args.storyboard_batch:
+        if (
+            args.variant
+            or args.precision
+            or args.acceleration
+            or args.attention != "auto_exact"
+            or args.adaln_cache_ref is not None
+        ):
+            parser.error("--storyboard-batch uses the fixed FL2VA FP8 PAI8 settings")
+        dit, pipe = storyboard_batch(
+            model_path=args.model_path,
+            device_id=args.device_id,
+            resource_group=args.resource_group,
+            runtime_id=args.runtime_id,
+        )
+        for folder, key, doc in (("components", "component_id", dit), ("pipelines", "pipeline_id", pipe)):
+            destination = args.out / folder
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / f"{doc[key]}.json").write_text(dumps(doc), encoding="utf-8")
+        print(f"wrote one storyboard component and its pipeline to {args.out}", file=sys.stderr)
+        return 0
     docs = grid(
-        args.variant,
-        args.precision,
-        args.acceleration,
+        args.variant or VARIANTS,
+        args.precision or PRECISIONS,
+        args.acceleration or ACCELERATIONS,
         model_path=args.model_path,
         device_id=args.device_id,
         resource_group=args.resource_group,

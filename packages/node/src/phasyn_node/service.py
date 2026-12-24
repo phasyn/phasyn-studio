@@ -62,6 +62,21 @@ FINAL_PUSH_TIMEOUT = httpx.Timeout(1.5, connect=0.5)
 CAPABILITY_FILTER_MAX = 256
 
 
+AUTOSTART_BUSY_RETRIES = 6
+AUTOSTART_POLL_S = 2.0
+
+
+def _group_of(inst: ComponentInstance) -> str:
+    device = inst.settings.stored["load"].get("device") or {}
+    return str(device.get("resource_group") or inst.component_id)
+
+
+def _research_last(inst: ComponentInstance) -> bool:
+    """Product components before research ones (by id or label); the stable sort keeps the configured order."""
+    label = str(inst.settings.definition.get("label") or "")
+    return "research" in inst.component_id.lower() or "研究" in label
+
+
 class NodeService:
     """Own the node's component instances, files, recordings and runtime services."""
 
@@ -85,6 +100,8 @@ class NodeService:
         self._data_lock = data_lock
         self._owns_lock = False
         self.locks = ResourceLocks()
+        # resource_group -> autostart members still to load at start-up (others wait; see _warmup)
+        self.boot_reserved: dict[str, set[str]] = {}
         self.instances: dict[str, ComponentInstance] = {}
         self.active_calls: dict[str, ComponentInstance] = {}
         self.shutting_down = False
@@ -314,35 +331,74 @@ class NodeService:
                     error.get("message"),
                 )
         # autostart 只在服務啟動時處理一次；同一 resource_group 依序啟動（等前一個載入結束），不同 group 並行。
+        # 開機期間每個 group 先保留給自己的 autostart 元件：別的元件（例如被早到的 run 叫起的研究用元件）在那之前
+        # 載入會得到 DEVICE_BUSY，常駐的產品元件先載入（研究用的排在最後）。
         groups: dict[str, list[ComponentInstance]] = {}
         for inst in list(self.instances.values()):
             if inst.settings.definition.get("autostart"):
-                device = inst.settings.stored["load"].get("device") or {}
-                groups.setdefault(
-                    str(device.get("resource_group") or inst.component_id), []
-                ).append(inst)
-        await asyncio.gather(
-            *(self._autostart_group(members) for members in groups.values())
-        )
+                groups.setdefault(_group_of(inst), []).append(inst)
+        for group, members in groups.items():
+            members.sort(key=_research_last)
+            self.boot_reserved[group] = {m.component_id for m in members}
+        try:
+            await asyncio.gather(
+                *(
+                    self._autostart_group(group, members)
+                    for group, members in groups.items()
+                )
+            )
+        finally:
+            self.boot_reserved.clear()
         self.notify_change()
 
-    async def _autostart_group(self, members: list[ComponentInstance]) -> None:
-        """Start one resource group's autostart members one after another (each waits for the previous load)."""
+    async def _autostart_group(
+        self, group: str, members: list[ComponentInstance]
+    ) -> None:
+        """Start one resource group's autostart members one after another (each waits for the previous load).
+
+        A member refused because its group is busy (DEVICE_BUSY: a call or load of another component holds it)
+        waits until the group is free and starts again, a bounded number of times; other refusals are final.
+        """
         deadline_s = float(self.config.load_timeout_seconds) + 120.0
         for inst in members:
-            if self.shutting_down:
-                return
-            try:
-                await inst.start()
-                log.info("autostart：已啟動元件 %s", inst.component_id)
-            except ComponentError as exc:
-                log.warning(
-                    "autostart：元件 %s 無法啟動（不重試）：%s",
-                    inst.component_id,
-                    exc.message,
-                )
-                continue
-            await inst.wait_settled(deadline_s)
+            for attempt in range(AUTOSTART_BUSY_RETRIES + 1):
+                if self.shutting_down:
+                    return
+                try:
+                    await inst.start()
+                    log.info("autostart：已啟動元件 %s", inst.component_id)
+                except ComponentError as exc:
+                    if exc.code != "DEVICE_BUSY" or attempt == AUTOSTART_BUSY_RETRIES:
+                        log.warning(
+                            "autostart：元件 %s 無法啟動（不重試）：%s",
+                            inst.component_id,
+                            exc.message,
+                        )
+                        break
+                    log.warning(
+                        "autostart：元件 %s 的 resource_group %s 忙碌，等它空出後重試（第 %d 次）：%s",
+                        inst.component_id,
+                        group,
+                        attempt + 1,
+                        exc.message,
+                    )
+                    await self._wait_group_free(group)
+                    continue
+                await inst.wait_settled(deadline_s)
+                break
+            self.boot_reserved.get(group, set()).discard(inst.component_id)
+
+    async def _wait_group_free(self, group: str) -> None:
+        """Poll until nothing holds ``group`` (bounded by the load timeout; the caller retries either way)."""
+        waited = 0.0
+        limit = float(self.config.load_timeout_seconds)
+        while (
+            self.locks.holder(group) is not None
+            and waited < limit
+            and not self.shutting_down
+        ):
+            await asyncio.sleep(AUTOSTART_POLL_S)
+            waited += AUTOSTART_POLL_S
 
     def begin_shutdown(self) -> None:
         """停止接受新的 call/start，並對進行中的 call 送 cooperative 取消（在 event loop 上呼叫）."""

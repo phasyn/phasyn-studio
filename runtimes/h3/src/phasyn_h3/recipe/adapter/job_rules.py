@@ -14,7 +14,7 @@ from phasyn_h3.recipe.abi.values import UINT64_MAX, get_path, parse_seed
 
 from . import constants
 from ._diag import INVALID, UNSUPPORTED, err, warn
-from .geometry import build_geometry
+from .geometry import build_geometry, has_keyframe_pair
 from .materials import TASK_POLICIES, material_diagnostics
 
 
@@ -239,6 +239,7 @@ def validate_job_semantics(
         )
     )
     _, geometry_diags = build_geometry(
+        keyframe_pair=has_keyframe_pair(request),
         requested_seconds=output.get("requested_seconds"),
         width=output.get("width"),
         height=output.get("height"),

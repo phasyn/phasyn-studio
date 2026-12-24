@@ -2,9 +2,10 @@ import { useQueries } from "@tanstack/react-query";
 import type { StudioLibraryItem, StudioPrevis } from "@/api/generated/contracts";
 import { mediaUrl } from "@/api/http";
 import { t } from "@/i18n";
+import { sourceIds } from "../model/drawings";
 
-export function useLayerImages(scene: StudioPrevis, library: StudioLibraryItem[]) {
-  const ids = Array.from(new Set(scene.layers.flatMap((l) => (l.kind === "image" && (l.item_id != null && l.item_id !== "") ? [l.item_id] : []))));
+export function useLayerImages(scene: StudioPrevis, library: StudioLibraryItem[], frame?: number) {
+  const ids = [...sourceIds(scene, frame)];
   const items = ids.map((id) => library.find((item) => item.item_id === id && item.kind === "image"));
   const queries = useQueries({
     queries: items.map((item, index) => ({

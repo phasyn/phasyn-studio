@@ -51,6 +51,7 @@ from ..tools import (
     run_tool,
     summarize_stderr,
 )
+from . import lora_pairs
 from ._failure import media_failure
 
 
@@ -70,7 +71,6 @@ LETTERBOX_MAX = 24
 SILENCE_RATE = 48000
 SILENCE_SECONDS = 2.5
 NTSC_FPS = (29.0, 31.0)
-REFERENCE_MARGIN_S = 0.25
 LIMITS = replace(DEFAULT_LIMITS, max_frames=1_000_000, process_timeout_seconds=3600.0)
 PARAMS: dict[str, dict[str, Any]] = {
     "scene_threshold": {
@@ -99,6 +99,25 @@ PARAMS: dict[str, dict[str, Any]] = {
         "default": 40,
     },
     "seed": {"type": "integer", "minimum": 0, "default": 0},
+    # reference stills: at least this many shots away from the clip's own (1 = the nearest other shot)
+    "reference_min_gap": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1},
+    # and of another scene: colour-histogram overlap with the clip's middle frame at most this (1.0 = no limit)
+    "reference_max_scene_overlap": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 1.0,
+    },
+    # candidate shots for a later reference choice (media.lora_cutout): the nearest this many usable shots on each
+    # side at least reference_min_gap away, any scene, their middle frames published once per shot (0 = none)
+    "reference_candidates": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 16,
+        "default": 0,
+    },
+    # preference pairs: windows cut at the same times from both renders of a pair
+    "pair_windows": {"type": "integer", "minimum": 1, "maximum": 4, "default": 3},
 }
 _ROLE_LIMIT = {
     "train": "max_clips_per_source",
@@ -415,6 +434,10 @@ class _SourceJob:
         self.fps = self.info.fps_num / self.info.fps_den
         self.dec = _Decoder(ctx, self.path)
         self.last_sheet = b""
+        self.all_shots: list[stats.Shot] = []
+        self.scene_hists: dict[int, np.ndarray | None] = {}
+        self.candidate_stills: dict[int, dict[str, Any]] = {}
+        self.rules = stats.WindowRules(clip_seconds=c.CLIP_FRAMES / c.CLIP_FPS)
 
     def telecine(self) -> dict[str, Any]:
         if not NTSC_FPS[0] < self.fps < NTSC_FPS[1]:
@@ -474,6 +497,7 @@ class _SourceJob:
             seed=int(self.params["seed"]) + index,
         )
         windows = stats.pick_windows(shots, rules)
+        self.all_shots, self.rules = shots, rules
         skipped: dict[str, int] = {}
         for shot in shots:
             reason = stats.shot_problem(shot, rules)
@@ -556,6 +580,36 @@ class _SourceJob:
             return {**entry, "rejected": "letterbox"}
         if st["hidden_cut"]:
             return {**entry, "rejected": "hidden_cut"}
+        limit = float(self.params["reference_max_scene_overlap"])
+        accept = None
+        if limit < 1.0:
+            target = stats.colour_hist(frames[c.CLIP_FRAMES // 2])
+            accept = lambda s: self._scene_overlap(s, target) <= limit  # noqa: E731 - one shot predicate
+        refs = stats.reference_shots(
+            self.all_shots,
+            shot.index,
+            self.rules,
+            min_gap=int(self.params["reference_min_gap"]),
+            accept=accept,
+        )
+        per_side = int(self.params["reference_candidates"])
+        before, after = (
+            stats.candidate_shots(
+                self.all_shots,
+                shot.index,
+                self.rules,
+                min_gap=int(self.params["reference_min_gap"]),
+                per_side=per_side,
+            )
+            if per_side
+            else ([], [])
+        )
+        if not refs and not (before or after):
+            return {
+                **entry,
+                "rejected": "no_other_scene" if accept is not None else "no_other_shot",
+            }
+        entry["reference_shots"] = [r.index for r in refs]
         meta = {"role": "lora_clip", "clip_id": clip_id, "source_id": src["source_id"]}
         video = self.dec.encode(frames, self.codec, "matroska")
         entry["video"] = _publish(
@@ -573,9 +627,17 @@ class _SourceJob:
         )
         regions = [o["region"] for o in overlays]
         entry["references"] = [
-            self.reference(shot, start, which, meta, regions=regions)
-            for which in (0, 1)
+            self.reference(ref, which, meta, regions=regions)
+            for which, ref in enumerate(refs)
         ]
+        if per_side:
+            entry["reference_candidates"] = {
+                side: [
+                    {"shot": s.index, "image": self.candidate(s, regions=regions)}
+                    for s in shots
+                ]
+                for side, shots in (("before", before), ("after", after))
+            }
         tiles = np.concatenate(
             [_thumb(frames[i]) for i in (0, c.CLIP_FRAMES // 2, c.CLIP_FRAMES - 1)],
             axis=1,
@@ -596,40 +658,75 @@ class _SourceJob:
         entry["loss_masks"] = [dict(o) for o in overlays]
         return entry
 
+    def _scene_overlap(self, shot: stats.Shot, target: np.ndarray) -> float:
+        """Colour overlap of a shot's reference still (its middle frame) with the clip's middle frame."""
+        hist = self.scene_hists.get(shot.index)
+        if hist is None:
+            frame = self.dec.rgb(shot.start + shot.seconds / 2, 1, decimate=False)
+            if frame.shape[0] != 1:
+                frame = self.dec.rgb(shot.start, 1, decimate=False)
+            hist = stats.colour_hist(frame[0]) if frame.shape[0] == 1 else None
+            self.scene_hists[shot.index] = hist
+        return 1.0 if hist is None else stats.scene_overlap(hist, target)
+
     def reference(
         self,
-        shot: stats.Shot,
-        start: float,
+        ref: stats.Shot,
         which: int,
         meta: dict[str, Any],
         *,
         regions: Sequence[Sequence[int]],
     ) -> dict[str, Any]:
-        """A still of the same shot outside the window when the shot is long enough, else the window's edge.
+        """A still from the middle of another shot of the source (``stats.reference_shots``), never the clip's own.
 
         Static overlays are blanked in it: a reference conditions the model, so a logo in it would be copied.
         """
-        seconds = c.CLIP_FRAMES / c.CLIP_FPS
-        if which == 0:
-            t = shot.start + 0.05 if start - shot.start >= REFERENCE_MARGIN_S else start
-        else:
-            t = (
-                shot.end - 0.1
-                if shot.end - (start + seconds) >= REFERENCE_MARGIN_S
-                else start + seconds - 1 / c.CLIP_FPS
-            )
-        frame = self.dec.rgb(max(0.0, t), 1, decimate=False)
-        if frame.shape[0] != 1:
-            frame = self.dec.rgb(start, 1, decimate=False)
-        if regions:
-            frame = stats.fill_regions(frame[0], regions)[None]
-        png = self.dec.encode(frame, ["-frames:v", "1", "-c:v", "png"], "image2pipe")
+        t, png = self._middle_png(ref, regions)
         return _publish(
             self.ctx,
             png,
             "image/png",
-            {**meta, "role": "lora_reference", "index": which, "seconds": round(t, 3)},
+            {
+                **meta,
+                "role": "lora_reference",
+                "index": which,
+                "seconds": round(t, 3),
+                "shot": ref.index,
+            },
             "media.image.v1",
+        )
+
+    def candidate(
+        self, ref: stats.Shot, *, regions: Sequence[Sequence[int]]
+    ) -> dict[str, Any]:
+        """A candidate shot's middle frame (overlays blanked as in :meth:`reference`), published once per shot."""
+        if ref.index not in self.candidate_stills:
+            t, png = self._middle_png(ref, regions)
+            self.candidate_stills[ref.index] = _publish(
+                self.ctx,
+                png,
+                "image/png",
+                {
+                    "role": "lora_reference_candidate",
+                    "source_id": self.source["source_id"],
+                    "seconds": round(t, 3),
+                    "shot": ref.index,
+                },
+                "media.image.v1",
+            )
+        return self.candidate_stills[ref.index]
+
+    def _middle_png(
+        self, ref: stats.Shot, regions: Sequence[Sequence[int]]
+    ) -> tuple[float, bytes]:
+        t = ref.start + ref.seconds / 2
+        frame = self.dec.rgb(max(0.0, t), 1, decimate=False)
+        if frame.shape[0] != 1:
+            frame = self.dec.rgb(ref.start, 1, decimate=False)
+        if regions:
+            frame = stats.fill_regions(frame[0], regions)[None]
+        return t, self.dec.encode(
+            frame, ["-frames:v", "1", "-c:v", "png"], "image2pipe"
         )
 
 
@@ -655,10 +752,17 @@ class LoraClipsProvider(BaseProvider):
                 Port(
                     "videos",
                     c.SOURCES_TYPE,
-                    required=True,
+                    required=False,
                     transport="inline",
-                    description="[{file: FileRef, source_id, label, role: train|heldout|eval_only}]",
-                )
+                    description="[{file: FileRef, source_id, label, role: train|heldout|eval_only}]（與 pairs 二選一）",
+                ),
+                Port(
+                    "pairs",
+                    c.PAIRS_TYPE,
+                    required=False,
+                    transport="inline",
+                    description="[{pair_id, preferred: FileRef, rejected: FileRef, references: [FileRef]}]：偏好配對（與 videos 二選一）",
+                ),
             ],
             outputs=[
                 Port(
@@ -691,8 +795,14 @@ class LoraClipsProvider(BaseProvider):
         )
 
     def invoke(self, ctx: RunContext) -> None:
-        """Cut every source and publish the dataset document."""
+        """Cut every source (or every preference pair) and publish the dataset document."""
         params = _params(ctx)
+        has_videos = ctx.optional_input("videos") is not None
+        if has_videos == (ctx.optional_input("pairs") is not None):
+            raise ComponentError("INVALID_ARGUMENT", "需要 videos 或 pairs 其中一個")
+        if not has_videos:
+            self._invoke_pairs(ctx, params)
+            return
         sources = _sources(ctx)
         try:
             codec = _clip_codec()
@@ -731,11 +841,101 @@ class LoraClipsProvider(BaseProvider):
                 "kept": sum(1 for c in clips if not c.get("rejected")),
             },
         }
-        out = ctx.new_file(
-            "dataset", "application/json", {"clips": len(clips), "sources": len(infos)}
+        _write_dataset(ctx, doc)
+
+    def _invoke_pairs(self, ctx: RunContext, params: dict[str, Any]) -> None:
+        pairs = lora_pairs.pairs_input(ctx)
+        try:
+            codec = _clip_codec()
+            encoder = _Decoder(ctx, Path())
+
+            def encode_clip(frames: np.ndarray, meta: dict[str, Any]) -> dict[str, Any]:
+                return _clip_files(ctx, encoder, codec, frames, meta)
+
+            infos, clips = [], []
+            for pair in pairs:
+                with ctx.recorder.phase(f"pair.{pair['pair_id']}"):
+                    info, got = lora_pairs.cut_pair(
+                        ctx,
+                        pair,
+                        int(params["pair_windows"]),
+                        decoder=lambda path: _Decoder(ctx, path),
+                        encode_clip=encode_clip,
+                        limits=LIMITS,
+                    )
+                infos.append(info)
+                clips.extend(got)
+            silence = _silence(ctx)
+        except MediaError as exc:
+            raise media_failure(ctx, exc, what="LoRA pair clips") from exc
+        _write_dataset(
+            ctx,
+            {
+                "schema": c.DATASET_SCHEMA,
+                "kind": "preference",
+                "clip": {
+                    "frames": c.CLIP_FRAMES,
+                    "fps": c.CLIP_FPS,
+                    "width": c.CLIP_WIDTH,
+                    "height": c.CLIP_HEIGHT,
+                },
+                "parameters": params,
+                "sources": infos,
+                "clips": clips,
+                "silence": silence,
+                "counts": {
+                    "clips": len(clips),
+                    "kept": sum(1 for cl in clips if not cl.get("rejected")),
+                    "pairs": lora_pairs.kept_pairs(clips),
+                },
+            },
         )
-        out.write(json.dumps(doc, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-        ctx.set_file_output("dataset", out)
+
+
+def _clip_files(
+    ctx: RunContext,
+    dec: _Decoder,
+    codec: list[str],
+    frames: np.ndarray,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Publish one clip's video and its three-frame contact sheet."""
+    video = _publish(
+        ctx,
+        dec.encode(frames, codec, "matroska"),
+        "video/x-matroska",
+        {
+            **meta,
+            "frames": c.CLIP_FRAMES,
+            "fps": c.CLIP_FPS,
+            "width": c.CLIP_WIDTH,
+            "height": c.CLIP_HEIGHT,
+        },
+        "media.video.v1",
+    )
+    tiles = np.concatenate(
+        [_thumb(frames[i]) for i in (0, c.CLIP_FRAMES // 2, c.CLIP_FRAMES - 1)],
+        axis=1,
+    )
+    jpeg = dec.encode(
+        tiles[None],
+        ["-frames:v", "1", "-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj444p"],
+        "image2pipe",
+    )
+    sheet = _publish(
+        ctx, jpeg, "image/jpeg", {**meta, "role": "lora_sheet"}, "media.image.v1"
+    )
+    return {"video": video, "sheet": sheet}
+
+
+def _write_dataset(ctx: RunContext, doc: dict[str, Any]) -> None:
+    out = ctx.new_file(
+        "dataset",
+        "application/json",
+        {"clips": len(doc["clips"]), "sources": len(doc["sources"])},
+    )
+    out.write(json.dumps(doc, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    ctx.set_file_output("dataset", out)
 
 
 __all__ = ["LoraClipsProvider"]

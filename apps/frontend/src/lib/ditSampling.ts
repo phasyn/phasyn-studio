@@ -2,6 +2,7 @@
 // 元件組合或鏡頭固定了別的值時，元件會在 DiT 步驟回 INVALID_ARGUMENT（前面的文字條件、VAE 編碼已經白跑）。
 // 沒有 LoRA 的原版 DiT 沒有合約，固定別的步數會照跑——不會失敗，但跑的不是元件預設（例如原版 50 步被固定成 8 步）。
 import type { ComponentDescriptor } from "@/api/generated/contracts";
+import { namesExperiment } from "@/lib/experimental";
 import { isListed, isRecord } from "@/lib/json";
 import { t } from "@/i18n";
 import { formatList } from "@/i18n/format";
@@ -13,6 +14,52 @@ export type SamplingKey = (typeof SAMPLING_KEYS)[number];
 const LABELS: Record<SamplingKey, string> = { steps: t("步數"), video_shift: "video shift", audio_shift: "audio shift" };
 
 type Dit = Pick<ComponentDescriptor, "component_id" | "provider_id" | "settings">;
+
+const PAI8_PARAMETERS = new Set<string>([...SAMPLING_KEYS, "seed", "lora_scales"]);
+const PAI8_ATTENTION = ["auto_exact", "pytorch_sdpa", "flash_attention_3", "flash_attention_4", "fp8_fa_sm120"] as const;
+
+/** The H3 automatic picker excludes x- variants even with an ordinary display name. */
+export function isH3Experiment(id: string, label: string): boolean {
+  return /^x-/iu.test(id) || /^x-/iu.test(label) || namesExperiment(id, label);
+}
+
+/** Only auto-select the native FP8 PAI recipe. An explicit ext_attn=false also opts out. */
+export function isPai8Dit(component: ComponentDescriptor, variant: string, parameters: Readonly<Record<string, unknown>> = {}): boolean {
+  const { settings } = component;
+  if (component.provider_id !== DIT_PROVIDER || settings.restart_required || isH3Experiment(component.component_id, component.label)) return false;
+  const load = settings.loaded ?? settings.stored.load;
+  const options = load.provider_options;
+  if (options?.["mode"] !== "approximate" || (options["variant"] ?? "fl2va") !== variant || load.precision?.quantization?.["scheme"] !== "fp8_e4m3") return false;
+  const cache = options["ref_kv_cache"];
+  if (cache != null && (!isRecord(cache) || cache["mode"] !== "off")) return false;
+  const attention = options["attention"];
+  if (attention != null && (!isRecord(attention) || !isListed(attention["provider"] ?? "auto_exact", PAI8_ATTENTION))) return false;
+  if ("ext_attention" in options) return false;
+  const invoke = { ...settings.stored.invoke, ...parameters };
+  if (Object.keys(invoke).some((key) => !PAI8_PARAMETERS.has(key))) return false;
+  if (invoke["steps"] !== 8 || invoke["video_shift"] !== 12 || invoke["audio_shift"] !== 3 || acceptedSteps(component)?.includes(8) === false) return false;
+
+  // The runtime publishes contract IDs even for renamed manifests. Older catalogs only have the configured paths.
+  const id = `pai-h3-${variant}-acc8`;
+  const scales = invoke["lora_scales"];
+  if (isRecord(scales) && id in scales) return false;
+  const compatibility = component.facts?.["lora_compatibility"];
+  const rules = isRecord(compatibility) ? compatibility["rules"] : null;
+  const acceleration = Array.isArray(rules) ? rules.filter(isRecord).filter((rule) => rule["role"] === "acceleration") : [];
+  if (acceleration.length > 0 && (acceleration.length !== 1 || acceleration[0]?.["id"] !== id)) return false;
+  const stack = options["loras"];
+  const single = options["lora"];
+  const stacked = Array.isArray(stack) && stack.length > 0;
+  if (stacked && single != null) return false;
+  const entries: unknown[] = stacked ? stack : [single];
+  const named = entries.filter(isRecord).filter((entry) => {
+    const path = entry["manifest_path"];
+    return typeof path === "string" && /(?:^|[/\\])pai-h3-(?:fl2va|ref2va)-acc8\.json$/u.test(path);
+  });
+  if (named.length === 0) return acceleration.length === 1;
+  const adapter = named[0];
+  return named.length === 1 && adapter !== undefined && String(adapter["manifest_path"]).endsWith(`${id}.json`) && (adapter["scale"] ?? 1) === 1;
+}
 
 /** 元件保存的 invoke 預設（steps／video_shift／audio_shift）；沒有回報的鍵不列。 */
 export function storedSampling(component: Dit): Partial<Record<SamplingKey, number>> {

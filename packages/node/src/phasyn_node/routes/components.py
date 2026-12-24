@@ -71,11 +71,16 @@ def _control_routes(router: APIRouter, service: NodeService) -> None:
         inst = service.instance(component_id)
         body = await read_contract_json(request, "ControlRequest", what="控制請求")
         replace = bool(body.get("replace_exclusive", False))
+        keep = bool(body.get("keep_resident", False))
         if body["action"] == "start":
-            return json_response(await inst.start(replace_exclusive=replace))
+            return json_response(
+                await inst.start(replace_exclusive=replace, keep_resident=keep)
+            )
         if body["action"] == "stop":
             return json_response(await inst.stop())
-        return json_response(await inst.restart(replace_exclusive=replace))
+        return json_response(
+            await inst.restart(replace_exclusive=replace, keep_resident=keep)
+        )
 
 
 def _invoke_routes(router: APIRouter, service: NodeService) -> None:

@@ -2,6 +2,7 @@ import {
   Color,
   DirectionalLight,
   DoubleSide,
+  GridHelper,
   Group,
   HemisphereLight,
   Mesh,
@@ -19,6 +20,7 @@ import {
 } from "three";
 import type { StudioPrevis } from "@/api/generated/contracts";
 import { t } from "@/i18n";
+import { drawingAt } from "../model/drawings";
 import { paint } from "./composition";
 import { PuppetGeometry } from "./puppet";
 import { DEPTH_FAR, DEPTH_NEAR, interpolate, lensAt, NEUTRAL, placement } from "./spaceModel";
@@ -58,11 +60,15 @@ function depthMaterial(map: Texture | null) {
 
 class SpaceRenderer {
   readonly gl = new WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: false, powerPreference: "low-power" });
-  readonly puppet = new PuppetGeometry();
+  readonly puppet: PuppetGeometry;
+  private grid?: GridHelper;
   readonly plane = new PlaneGeometry();
   readonly figure = silhouette();
   readonly materials = new Map<string, Material>();
   readonly textures = new Map<HTMLImageElement, Texture>();
+  constructor(preview = false) {
+    this.puppet = new PuppetGeometry(preview);
+  }
 
   texture(image: HTMLImageElement) {
     let tex = this.textures.get(image);
@@ -74,7 +80,7 @@ class SpaceRenderer {
     }
     return tex;
   }
-  render(canvas: HTMLCanvasElement, spec: StudioPrevis, frame: number, images: ReadonlyMap<string, HTMLImageElement>, depth: boolean) {
+  render(canvas: HTMLCanvasElement, spec: StudioPrevis, frame: number, images: ReadonlyMap<string, HTMLImageElement>, depth: boolean, gridUnit?: number) {
     const aspect = canvas.width / canvas.height,
       camera = lensAt(spec, frame, aspect);
     const scene = new Scene();
@@ -85,9 +91,15 @@ class SpaceRenderer {
     const activeMaterials = new Set<string>();
     const usedTextures = new Set<HTMLImageElement>();
     try {
+      if (gridUnit !== undefined) {
+        this.grid ??= new GridHelper(32, 32, 0x567496, 0x2a3c58);
+        this.grid.scale.setScalar(gridUnit);
+        scene.add(this.grid);
+      }
       spec.layers.forEach((layer, index) => {
         const { position, size } = placement(spec, frame, index, aspect);
-        const image = (layer.item_id != null && layer.item_id !== "") ? images.get(layer.item_id) : undefined;
+        const current = drawingAt(layer, frame);
+        const image = current !== null && current !== "" ? images.get(current) : undefined;
         if (layer.kind === "image" && !image) throw new Error(t("預演圖層的圖片尚未載入。"));
         const map = image ? this.texture(image) : null;
         if (image) usedTextures.add(image);
@@ -118,10 +130,12 @@ class SpaceRenderer {
       if (this.gl.domElement.width !== canvas.width || this.gl.domElement.height !== canvas.height)
         this.gl.setSize(canvas.width, canvas.height, false);
       this.gl.render(scene, camera);
+      if (canvas === this.gl.domElement) return;
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error(t("無法建立預演畫布。"));
       ctx.drawImage(this.gl.domElement, 0, 0);
     } finally {
+      if (this.grid) scene.remove(this.grid);
       for (const [key, material] of this.materials) {
         if (!activeMaterials.has(key)) {
           material.dispose();
@@ -142,6 +156,7 @@ class SpaceRenderer {
     for (const material of this.materials.values()) material.dispose();
     this.materials.clear();
     this.puppet.dispose();
+    this.grid?.dispose();
     this.plane.dispose();
     this.figure.dispose();
     this.gl.dispose();
@@ -149,7 +164,28 @@ class SpaceRenderer {
   }
 }
 
-/** One WebGL context for this open editor, including full-size exports. Flat scenes continue to use Canvas2D. */
+// Keep a live WebGL canvas for the duration of a rehearsal only. The art thumbnails
+// and full-resolution exports must never overwrite the live performance.
+export function openRehearsal() {
+  let view: SpaceRenderer;
+  try {
+    view = new SpaceRenderer(true);
+  } catch {
+    throw new Error(t("此瀏覽器無法建立 WebGL 2，請切換至平面構圖或啟用圖形加速。"));
+  }
+  const canvas = view.gl.domElement;
+  const images = new Map<string, HTMLImageElement>();
+  return {
+    canvas,
+    draw(scene: StudioPrevis, frame: number, width: number, height: number, gridUnit: number) {
+      if (canvas.width !== width || canvas.height !== height) view.gl.setSize(width, height, false);
+      view.render(canvas, scene, frame, images, false, gridUnit);
+    },
+    dispose() { canvas.remove(); view.dispose(); },
+  };
+}
+
+/** One WebGL context for the original art including full-size exports. Flat scenes continue to use Canvas2D. */
 export class PrevisPainter {
   private renderer: SpaceRenderer | null = null;
   draw(canvas: HTMLCanvasElement, scene: StudioPrevis, frame: number, images: ReadonlyMap<string, HTMLImageElement>, depth: boolean) {

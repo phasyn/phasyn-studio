@@ -26,6 +26,7 @@ BUILTIN: dict[str, str] = {
     "dataset.export": "phasyn_components.providers.dataset:DatasetExportProvider",
     "lora.register": "phasyn_components.providers.lora_register:LoraRegisterProvider",
     "media.lora_clips": "phasyn_media.providers.lora_clips:LoraClipsProvider",
+    "media.lora_cutout": "phasyn_media.providers.lora_cutout:LoraCutoutProvider",
     "media.mux": "phasyn_media.providers.mux:MuxProvider",
     "media.previs_animatic": "phasyn_media.providers.animatic:PrevisAnimaticProvider",
     "media.probe": "phasyn_media.providers.mux:ProbeProvider",

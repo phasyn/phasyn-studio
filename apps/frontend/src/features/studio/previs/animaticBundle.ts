@@ -1,6 +1,7 @@
 import type { StudioLibraryItem, StudioPrevis, StudioProject, StudioShot } from "@/api/generated/contracts";
 import { t } from "@/i18n";
 import { valuesEqual } from "@/lib/json";
+import { sourceIds } from "../model/drawings";
 import { DEFAULT_SCENE } from "./composition";
 import type { PrevisPainter } from "./spacePainter";
 
@@ -48,7 +49,7 @@ export function sourceHeader(project: StudioProject, saved: StudioProject, shot:
   const changed = () => new Error(t("預演或來源素材已變更，請重新確認後再匯出。"));
   if (version?.frames !== shot.frames || !valuesEqual(saved.format, project.format) ||
       !valuesEqual(version.previs ?? DEFAULT_SCENE, scene)) throw changed();
-  const ids = new Set(scene.layers.flatMap((l) => l.kind === "image" && l.item_id != null && l.item_id !== "" ? [l.item_id] : []));
+  const ids = sourceIds(scene);
   function source(id: string, kind: StudioLibraryItem["kind"]): Source {
     const item = library.find((i) => i.item_id === id && i.kind === kind);
     const file = stored.find((i) => i.item_id === id && i.kind === kind)?.file;

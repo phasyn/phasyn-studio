@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
+from ._packets import window_packets
 from .errors import MediaError
 
 
@@ -167,24 +168,13 @@ def seek_text(seconds: Fraction) -> str:
 
 
 def parse_packets(text: str, *, limit: int) -> dict[int, list[tuple[int, int]]]:
-    """``(pts, duration)`` per stream from ``ffprobe -show_entries packet=stream_index,pts,duration -of compact``."""
+    """Raw ``(pts, duration)`` per stream, before presentation edits."""
     packets: dict[int, list[tuple[int, int]]] = {}
-    count = 0
-    for line in text.splitlines():
-        fields = dict(
-            part.partition("=")[::2] for part in line.strip().split("|") if "=" in part
-        )
-        try:
-            stream, pts = int(fields["stream_index"]), int(fields["pts"])
-        except (KeyError, ValueError):
-            continue  # a packet without a timestamp cannot place a frame
-        duration = fields.get("duration", "")
-        count += 1
-        if count > limit:
-            raise MediaError("RESOURCE_EXHAUSTED", "片段範圍的 packet 數量超過掃描上限")
-        packets.setdefault(stream, []).append(
-            (pts, int(duration) if duration.lstrip("-").isdigit() else 0)
-        )
+    for packet in window_packets(text, limit=limit):
+        if packet.pts is not None:
+            packets.setdefault(packet.stream_index, []).append(
+                (packet.pts, packet.duration)
+            )
     return packets
 
 

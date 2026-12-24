@@ -1,9 +1,9 @@
 // Pure derivations of the swap wizard: source facts (cut detection wins over the browser), the cuts in use, the compute
-// route (default: the first ready ref2va pipeline) and its DiT's swap limit (per-segment limit by character count:
+// route (default: a ready PAI 8 ref2va pipeline) and its DiT's swap limit (per-segment limit by character count:
 // maxFramesFor), the segment plan, the time estimate, how many segments fit in one run, and what blocks each step.
 import { approximateTextTokens, type SegmentEtaInput } from "../model/eta";
 import { FORMAT_PRESETS } from "../model/project";
-import { ditDefaults, type StudioRoute } from "../model/routes";
+import { ditDefaults, pickDefaultRoute, type StudioRoute } from "../model/routes";
 import { cutKey, segmentKey, segmentSettings, STEP_IDS, type StepId, type SwapDraft } from "./draft";
 import { characterLimitReason, maxFramesFor, referenceAreaFor, routeImageEdge, segmentsPerRun, swapLimitsFor, type ResolvedSwapLimit } from "./limits";
 import { segmentPrompts, soundtrackSent } from "./job";
@@ -153,9 +153,9 @@ export function detectionStatus(view: DetectionView): StepContext["detection"] {
   return view.status;
 }
 
-/** Default swap route: the first ready ref2va pipeline; none ready → null (the output step asks the user to choose). */
+/** Without a ready native reference route, leave the choice to the user. */
 export function defaultSwapRoute(routes: readonly StudioRoute[]): string | null {
-  return routes.find((route) => route.capability === "ref2va" && route.ready)?.id ?? null;
+  return pickDefaultRoute(routes.filter((route) => route.capability === "ref2va"))?.id ?? null;
 }
 
 export interface StepContext {

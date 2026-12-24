@@ -289,6 +289,19 @@ def effective_requested_bounds(
 # ---------------------------------------------------------------------------
 
 
+def has_keyframe_pair(request: Mapping[str, Any]) -> bool:
+    """Limit short inserts to shots with both endpoint drawings."""
+    materials = request.get("materials") or ()
+    required = ["first_frame", "last_frame"]
+    return (
+        request.get("task") == "fl2va"
+        and isinstance(materials, (list, tuple))
+        and len(materials) == len(required)
+        and all(isinstance(m, Mapping) for m in materials)
+        and [m.get("role") for m in materials] == required
+    )
+
+
 def build_geometry(  # noqa: PLR0913 - Preserve the existing provider or recipe ABI.
     *,
     requested_seconds: Any,
@@ -296,6 +309,7 @@ def build_geometry(  # noqa: PLR0913 - Preserve the existing provider or recipe 
     height: Any,
     duration_policy: str,
     runtime_provider: str | None,
+    keyframe_pair: bool = False,
     fps: Any = constants.FPS,
     latent_dtype: str = constants.LATENT_WIRE_DTYPE,
     batch: int = 1,
@@ -324,7 +338,16 @@ def build_geometry(  # noqa: PLR0913 - Preserve the existing provider or recipe 
             err(INVALID, "requested_seconds 必須是數字", "output.requested_seconds")
         )
         return None, diags
-    if not math.isfinite(float(requested_seconds)) or not (
+    insert = (
+        keyframe_pair
+        and runtime_provider == constants.RUNTIME_SGLANG
+        and duration_policy == "preserve_generated"
+        and any(
+            requested_seconds == frames / constants.FPS
+            for frames in constants.INSERT_FRAMES
+        )
+    )
+    if not insert and not (
         constants.MIN_DURATION_SECONDS
         <= float(requested_seconds)
         <= constants.MAX_DURATION_SECONDS
@@ -375,6 +398,8 @@ def build_geometry(  # noqa: PLR0913 - Preserve the existing provider or recipe 
     if not (bounds is not None):
         raise AssertionError
     req_lo, req_hi = effective_requested_bounds(bounds)
+    if insert:
+        req_lo = req_hi = generated_seconds
     snapped_ok = (
         req_lo <= float(requested_seconds) <= req_hi
         and bounds.generated_frames[0] <= generated <= bounds.generated_frames[1]

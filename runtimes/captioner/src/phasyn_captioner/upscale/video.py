@@ -7,7 +7,8 @@
   is read as BT.709 limited range, which is what the H3 decoder writes, and the metadata says so); it yields exactly
   the counted number of frames or fails, and a watcher thread kills FFmpeg on cancel or deadline.
 * ``attach_audio`` stream-copies the source's audio next to the new video track and verifies that the result has the
-  expected frames and the same audio packets, codec and start/end times as the source.
+  expected frames and the same audio packets, codec and start time as the source; the end may move by the packet
+  duration rounding of the muxer (one video frame or two audio frames, see ``audio_end_tolerance``).
 """
 
 from __future__ import annotations
@@ -284,18 +285,60 @@ def _verify(
         raise MediaError("INTEGRITY_MISMATCH", "結果必須恰有一個 video 與一個 audio stream")
     check_video_stream(videos[0], fps=source.fps, expected_frames=frames, codec="h264", pixel_format="yuv420p")
     out = audios[0]
-    tolerance = max(out.tick_seconds, audio.tick_seconds) + 1e-9
-    problems = []
-    if out.codec_name != audio.codec:
-        problems.append(f"audio codec {out.codec_name} ≠ 來源 {audio.codec}")
-    if out.packets != audio.packets:
-        problems.append(f"audio packet 數 {out.packets} ≠ 來源 {audio.packets}")
-    if abs(out.start_seconds - audio.start_seconds) > tolerance or abs(out.end_seconds - audio.end_seconds) > tolerance:
-        problems.append(
-            f"audio 時間 {out.start_seconds:.6f}–{out.end_seconds:.6f} ≠ 來源 {audio.start_seconds:.6f}–{audio.end_seconds:.6f}"
-        )
+    copied = AudioTrack(
+        codec=str(out.codec_name or ""),
+        packets=out.packets,
+        start_seconds=out.start_seconds,
+        end_seconds=out.end_seconds,
+        tick_seconds=out.tick_seconds,
+        sample_rate=out.sample_rate,
+        channels=out.channels,
+    )
+    problems = copy_problems(copied, audio, source.fps)
     if problems:
         raise MediaError("INTEGRITY_MISMATCH", "複製音訊後驗證失敗：" + "；".join(problems))
 
 
-__all__ = ["COPY_AUDIO_CODECS", "AudioTrack", "FrameReader", "SourceVideo", "attach_audio", "inspect_source"]
+# Samples per AAC frame (and the frame size of the other copyable codecs' common case).
+_AUDIO_FRAME_SAMPLES = 1024
+
+
+def audio_end_tolerance(audio: AudioTrack, fps: Fraction) -> float:
+    """How far a stream-copied track's end may move without losing data.
+
+    Muxers recompute the last packet's duration when they copy it (FFmpeg 9 gives a trimmed final AAC packet its
+    full frame length again), so the end moves by up to one audio frame while every packet is still there. The
+    allowance is one video frame or two audio frames, whichever is larger; packet count, codec and start stay exact.
+    """
+    video_frame = float(1 / fps) if fps > 0 else 0.0
+    audio_frames = 2 * _AUDIO_FRAME_SAMPLES / audio.sample_rate if audio.sample_rate else 0.0
+    return max(video_frame, audio_frames, audio.tick_seconds) + 1e-9
+
+
+def copy_problems(copied: AudioTrack, source: AudioTrack, fps: Fraction) -> list[str]:
+    """What differs between a stream-copied audio track and its source (empty when the copy is faithful)."""
+    problems = []
+    if copied.codec != source.codec:
+        problems.append(f"audio codec {copied.codec} ≠ 來源 {source.codec}")
+    if copied.packets != source.packets:
+        problems.append(f"audio packet 數 {copied.packets} ≠ 來源 {source.packets}")
+    start_tolerance = max(copied.tick_seconds, source.tick_seconds) + 1e-9
+    if abs(copied.start_seconds - source.start_seconds) > start_tolerance or abs(
+        copied.end_seconds - source.end_seconds
+    ) > audio_end_tolerance(source, fps):
+        problems.append(
+            f"audio 時間 {copied.start_seconds:.6f}–{copied.end_seconds:.6f} ≠ 來源 {source.start_seconds:.6f}–{source.end_seconds:.6f}"
+        )
+    return problems
+
+
+__all__ = [
+    "COPY_AUDIO_CODECS",
+    "AudioTrack",
+    "FrameReader",
+    "SourceVideo",
+    "attach_audio",
+    "audio_end_tolerance",
+    "copy_problems",
+    "inspect_source",
+]

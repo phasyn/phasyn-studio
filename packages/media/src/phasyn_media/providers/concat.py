@@ -69,7 +69,7 @@ from ..soundtrack import (
     plan_soundtrack as _plan_soundtrack,
     soundtrack_chain,
 )
-from ..timeline import scan_timeline
+from ..timeline import audio_samples, scan_timeline
 from ..tools import find_ffmpeg, input_url, redact, run_tool, summarize_stderr
 from ._failure import media_failure
 from .timeline_export import TIMELINE_EXPORT_FACTS, export_timeline
@@ -875,11 +875,7 @@ def _resolve_audio_track(
 def _audio_samples(path: Path, ctx: RunContext) -> int | None:
     """Real length of the export's first audio stream in 48 kHz samples (packet scan: end minus start)."""
     timeline = scan_timeline(path, cancel=ctx.cancel_token)
-    audio = timeline.of_type("audio")
-    if not audio or audio[0].packets <= 0:
-        return None
-    stream = audio[0]
-    return round((stream.end_seconds - stream.start_seconds) * AUDIO_RATE)
+    return audio_samples(timeline, AUDIO_RATE)
 
 
 __all__ = [

@@ -924,7 +924,12 @@ export interface PhasynStudioContracts {
   StudioTakeAttachRequest?: StudioTakeAttachRequest;
   StudioTakeAttachResult?: StudioTakeAttachResult;
   StudioPrevisPose?: StudioPrevisPose;
+  StudioPrevisDrawing?: StudioPrevisDrawing;
   StudioPrevisLayer?: StudioPrevisLayer;
+  StudioPrevisActor?: StudioPrevisActor;
+  StudioPrevisMark?: StudioPrevisMark;
+  StudioPrevisBlockingKey?: StudioPrevisBlockingKey;
+  StudioPrevisBlocking?: StudioPrevisBlocking;
   StudioPrevis?: StudioPrevis;
   StudioDraftPlanRequest?: StudioDraftPlanRequest;
   StudioDraftApproval?: StudioDraftApproval;
@@ -995,6 +1000,7 @@ export interface PhasynStudioContracts {
   NodeStorageCleanResult?: NodeStorageCleanResult;
   StorageWork?: StorageWork;
   LoraTrainingSource?: LoraTrainingSource;
+  LoraTrainingPair?: LoraTrainingPair;
   LoraTrainingRoute?: LoraTrainingRoute;
   LoraTrainingEvalPrompt?: LoraTrainingEvalPrompt;
   LoraTrainingOptions?: LoraTrainingOptions;
@@ -1006,6 +1012,10 @@ export interface PhasynStudioContracts {
   LoraTrainingList?: LoraTrainingList;
   LocalImportRequest?: LocalImportRequest;
   LocalImportListing?: LocalImportListing;
+  RunStepOutputCache?: RunStepOutputCache;
+  ControllerOutputCacheConfig?: ControllerOutputCacheConfig;
+  OutputCacheReport?: OutputCacheReport;
+  OutputCacheClearResult?: OutputCacheClearResult;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -1353,6 +1363,10 @@ export interface ComponentDescriptor {
    * The owner declares that replacing a verified stopped attempt is safe for this component. Absent means no replacement.
    */
   retry_after_verified_stop?: boolean;
+  /**
+   * x-phasyn-extension：載入中元件決定數值的身分（effective load 去掉 model_path 與裝置位置、path-free model_identity、runtime_identity 的 SHA-256；phasyn_components.output_cache.loaded_identity）；沒有載入或元件沒有回報 model_identity＝null。主控的步驟輸出快取以它為鍵的一部分。
+   */
+  loaded_identity?: string | null;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -1485,6 +1499,10 @@ export interface ComponentDescriptorLite {
    * The owner declares that replacing a verified stopped attempt is safe for this component. Absent means no replacement.
    */
   retry_after_verified_stop?: boolean;
+  /**
+   * x-phasyn-extension：載入中元件決定數值的身分（effective load 去掉 model_path 與裝置位置、path-free model_identity、runtime_identity 的 SHA-256；phasyn_components.output_cache.loaded_identity）；沒有載入或元件沒有回報 model_identity＝null。主控的步驟輸出快取以它為鍵的一部分。
+   */
+  loaded_identity?: string | null;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -1601,6 +1619,10 @@ export interface RunRequest {
    */
   recovery_policy?: "retry_verified" | "observe_only";
   placement?: PlacementGuard;
+  /**
+   * x-phasyn-extension: true = every step of this run calls its component; no step reuses or stores a cached output.
+   */
+  no_cache?: boolean;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -1871,6 +1893,7 @@ export interface RunStepState {
   awaiting_receipt?: boolean;
   lora_compatibility?: LoraCompatibilityReceipt;
   component_load?: RunStepComponentLoad;
+  output_cache?: RunStepOutputCache;
   [k: string]: unknown | undefined;
 }
 /**
@@ -1963,6 +1986,38 @@ export interface RunStepComponentLoad {
   estimated_load_ms: number | null;
 }
 /**
+ * x-phasyn-extension：步驟輸出快取。hit=true：沒有送出呼叫，outputs 是先前同鍵呼叫的同一批 FileRef；hit=false：呼叫照常送出，成功後以 key 存入快取（stored）。
+ *
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "RunStepOutputCache".
+ */
+export interface RunStepOutputCache {
+  hit: boolean;
+  key: string;
+  /**
+   * hit=false：這次的輸出已存入快取
+   */
+  stored?: boolean;
+  /**
+   * hit=false 且沒有存入時的原因（例如呼叫回報的載入身分與鍵不同）
+   */
+  skipped_reason?: string;
+  /**
+   * hit=true：產生這批輸出的呼叫
+   */
+  source?: {
+    call_id: string | null;
+    recording_id: string | null;
+    node_id: string;
+    component_id: string;
+    finished_at: string | null;
+    /**
+     * 那次呼叫的實測耗時（started_at→finished_at；未知＝null）
+     */
+    duration_ms: number | null;
+  };
+}
+/**
  * x-phasyn-extension：Node → 主控「步驟有新的中間預覽」（POST /api/runs/{run_id}/steps/{step_id}/preview）。只有中繼資料、不含影像；best-effort：每個呼叫同時最多一個通知、永遠送最新一張，失敗不重送。
  *
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -2026,6 +2081,10 @@ export interface ControlRequest {
    * x-phasyn-extension：只對 start／restart 有意義。目標元件有 exclusive_group，且同 Node 同群組的其他成員都已載入但閒置時，true＝Node 先依序停止它們（同一把鎖內、記錄在事件裡）再載入目標；false（預設）＝回 409 EXCLUSIVE_GROUP_CONFLICT。成員正在 loading 或有進行中的呼叫時一律回 409 EXCLUSIVE_GROUP_BUSY；停止失敗就回錯誤、不載入。
    */
   replace_exclusive?: boolean;
+  /**
+   * x-phasyn-extension：只和 replace_exclusive=true 一起有意義。true＝只替換 load_policy 為 on_demand 的閒置成員；群組裡有常駐（resident）成員載入時回 409 EXCLUSIVE_GROUP_CONFLICT、什麼都不停（主控自動按需載入時用，避免依過時的目錄狀態停掉常駐元件）；false（預設）＝照 replace_exclusive 的規則，使用者明確要求時可以替換常駐成員。
+   */
+  keep_resident?: boolean;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -2330,6 +2389,7 @@ export interface ControllerConfig {
    * @maxItems 16
    */
   import_roots?: string[];
+  output_cache?: ControllerOutputCacheConfig;
 }
 /**
  * x-phasyn-extension：主控設定檔的插件區塊（只能在設定檔修改，API 無法變更）。
@@ -2352,6 +2412,19 @@ export interface ControllerPluginsConfig {
    * 上傳的插件壓縮檔上限（bytes，邊收邊計數）；超過回 413 PAYLOAD_TOO_LARGE。
    */
   max_package_bytes?: number;
+}
+/**
+ * x-phasyn-extension：步驟輸出快取的上限。max_entries=0 關閉快取；超過任一上限時最久沒用到的項目先移出（只忘記，不刪檔）。
+ *
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "ControllerOutputCacheConfig".
+ */
+export interface ControllerOutputCacheConfig {
+  max_entries?: number;
+  /**
+   * 快取項目引用的檔案總大小上限（bytes；附件也算）
+   */
+  max_bytes?: number;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -3155,6 +3228,7 @@ export interface StudioPrevis {
    * @maxItems 24
    */
   lens_keys?: StudioPrevisCamera3D[];
+  blocking?: StudioPrevisBlocking;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -3181,12 +3255,26 @@ export interface StudioPrevisLayer {
    * @maxItems 24
    */
   keys: StudioPrevisPose[];
+  /**
+   * Image layers start with item_id at frame zero. Each subsequent drawing holds until the next change, independently of the pose and camera.
+   *
+   * @maxItems 55
+   */
+  drawings?: StudioPrevisDrawing[];
   z_m?: number;
   /**
    * @minItems 1
    * @maxItems 24
    */
   rig_keys?: StudioPrevisRig[];
+}
+/**
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "StudioPrevisDrawing".
+ */
+export interface StudioPrevisDrawing {
+  frame: number;
+  item_id: string;
 }
 /**
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -3223,6 +3311,58 @@ export interface StudioPrevisCamera3D {
   target_y: number;
   target_z: number;
   focal_mm: number;
+}
+/**
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "StudioPrevisBlocking".
+ */
+export interface StudioPrevisBlocking {
+  stage_id: string;
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  actors: StudioPrevisActor[];
+  /**
+   * @minItems 1
+   * @maxItems 56
+   */
+  keys: StudioPrevisBlockingKey[];
+}
+/**
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "StudioPrevisActor".
+ */
+export interface StudioPrevisActor {
+  id: string;
+  name: string;
+}
+/**
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "StudioPrevisBlockingKey".
+ */
+export interface StudioPrevisBlockingKey {
+  frame: number;
+  view_deg: number;
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  marks: StudioPrevisMark[];
+}
+/**
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "StudioPrevisMark".
+ */
+export interface StudioPrevisMark {
+  id: string;
+  x: number;
+  z: number;
+  facing_deg: number;
+  screen?: {
+    x: number;
+    y: number;
+  };
 }
 /**
  * x-phasyn-extension：一次序列匯出（media.concat 的 run 參照）。
@@ -7332,6 +7472,23 @@ export interface LoraTrainingSource {
   role?: "train" | "heldout" | "eval_only";
 }
 /**
+ * x-phasyn-extension：一組偏好配對：同一個 prompt 與參考圖、不同 seed 的兩支 render，preferred 比 rejected 好
+ *
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "LoraTrainingPair".
+ */
+export interface LoraTrainingPair {
+  label?: string;
+  prompt: string;
+  /**
+   * @minItems 1
+   * @maxItems 4
+   */
+  references: FileRef[];
+  preferred: FileRef;
+  rejected: FileRef;
+}
+/**
  * x-phasyn-extension：比較路線：一個已存的元件組合（含一個 H3 DiT 步驟）；各強度只換掉那個 DiT
  *
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
@@ -7398,9 +7555,35 @@ export interface LoraTrainingOptions {
   allow_replace_idle_dit?: boolean;
   train_node_id?: string | null;
   max_auto_resumes?: number;
+  /**
+   * x-phasyn-extension：自動反推一次送幾張縮圖表（預設 8；1＝逐張。不同批次大小的 caption 措辭不同，跨工作比較時要固定）
+   */
+  review_batch_size?: number;
+  /**
+   * x-phasyn-extension：重用另一個訓練工作的選片（訓練與留出片段、caption、評估題目都相同；這次只改切割帶來的遮罩），用在只改一個處理的重跑比較；來源與切割設定必須相同
+   */
+  reuse_selection_from?: string | null;
+  /**
+   * flow：一般訓練（片段的速度回歸）；flow_dpo：偏好配對（Flow-DPO，常數 beta），由 pairs 決定
+   */
+  objective?: "flow" | "flow_dpo";
+  dpo_beta?: number;
+  pair_windows?: number;
+  /**
+   * 參考圖至少離片段自己的鏡頭幾個鏡頭（省略＝1，最近的其他鏡頭）
+   */
+  reference_min_gap?: number | null;
+  /**
+   * 參考圖與片段中間格的色彩直方圖重疊上限（0–1；省略＝不限，可同場景）
+   */
+  reference_max_scene_overlap?: number | null;
+  /**
+   * 參考圖改用角色去背白底（ISNet，media.lora_cutout）：每側檢查最近幾個鏡頭（離片段至少 reference_min_gap 個鏡頭、不限場景）；都沒有完整角色時用原規則的參考圖。省略＝關閉
+   */
+  reference_cutout_candidates?: number | null;
 }
 /**
- * x-phasyn-extension：建立 LoRA 訓練工作：影片、訓練方向與選用設定
+ * x-phasyn-extension：建立 LoRA 訓練工作：影片（或偏好配對）、訓練方向與選用設定；sources 與 pairs 二選一
  *
  * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
  * via the `definition` "LoraTrainingRequest".
@@ -7412,7 +7595,12 @@ export interface LoraTrainingRequest {
    * @minItems 1
    * @maxItems 64
    */
-  sources: LoraTrainingSource[];
+  sources?: LoraTrainingSource[];
+  /**
+   * @minItems 1
+   * @maxItems 2000
+   */
+  pairs?: LoraTrainingPair[];
   options?: LoraTrainingOptions;
 }
 /**
@@ -7420,7 +7608,7 @@ export interface LoraTrainingRequest {
  * via the `definition` "LoraTrainingAction".
  */
 export interface LoraTrainingAction {
-  action: "start_training" | "cancel" | "resume" | "stop_training" | "decide";
+  action: "start_training" | "cancel" | "resume" | "stop_training" | "decide" | "hold_training" | "release_training";
   choice?: "keep" | "discard";
   strength?: number;
 }
@@ -7531,6 +7719,13 @@ export interface LoraTraining {
   events: {
     [k: string]: unknown | undefined;
   }[];
+  /**
+   * 偏好訓練工作（沒有這個欄位＝一般訓練）
+   */
+  kind?: "preference";
+  pairs?: {
+    [k: string]: unknown | undefined;
+  }[];
   [k: string]: unknown | undefined;
 }
 /**
@@ -7566,4 +7761,38 @@ export interface LocalImportListing {
     size_bytes?: number;
     modified?: number;
   }[];
+}
+/**
+ * x-phasyn-extension：GET /api/output-cache：步驟輸出快取的上限、用量與項目（最近用到的在前）。
+ *
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "OutputCacheReport".
+ */
+export interface OutputCacheReport {
+  enabled: boolean;
+  max_entries: number;
+  max_bytes: number;
+  entries: number;
+  total_bytes: number;
+  items: {
+    key: string;
+    provider_id: string;
+    node_id: string;
+    component_id: string;
+    created_at: string;
+    last_used_at: string;
+    hits: number;
+    size_bytes: number;
+    files: number;
+  }[];
+}
+/**
+ * x-phasyn-extension：DELETE /api/output-cache：移出的項目數（只忘記快取項目；檔案留給產生它的 run 與儲存清理）。
+ *
+ * This interface was referenced by `PhasynStudioContracts`'s JSON-Schema
+ * via the `definition` "OutputCacheClearResult".
+ */
+export interface OutputCacheClearResult {
+  removed: number;
+  entries: number;
 }

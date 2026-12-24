@@ -1,6 +1,8 @@
 """Advance LoRA training jobs phase by phase; each phase is one or more ordinary runs.
 
-Phases: ``clips`` (cut the sources) -> ``review`` (automatic captions) -> ``select`` (clip choice, held-out
+Phases: ``clips`` (cut the sources and caption them in one pipelined run: a source's review runs on the GPU
+while the next source is cut on the CPU; jobs started before that keep a separate ``review`` phase) ->
+``select`` (clip choice, held-out
 split, leakage check; optionally a user review) -> ``encode`` (text and reference conditioning) -> ``train``
 (chunks; the trainer resumes from its checkpoint) -> ``compare`` (the same prompts and seed at every LoRA
 strength, at an early checkpoint and at the end) -> ``decide`` (the user keeps or discards) -> ``register``.
@@ -21,7 +23,7 @@ import asyncio
 import contextlib
 import copy
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -29,6 +31,7 @@ from phasyn_components import contracts
 from phasyn_components.canonical import digest
 from phasyn_components.errors import ComponentError
 from phasyn_components.ids import new_id
+from phasyn_components.load_policy import is_on_demand
 from phasyn_components.lora_training import constants as c, plan, selection
 from phasyn_components.timeutil import utc_now
 
@@ -49,6 +52,16 @@ TRAINER_STOPS = ("void", "diverged")
 # A step refused because its device or component was busy never started: a new run is sent (bounded)
 BUSY_CODES = {"DEVICE_BUSY", "COMPONENT_BUSY", "EXCLUSIVE_GROUP_BUSY"}
 MAX_BUSY_RETRIES = 30
+# a step's component cannot be called (stopped, not on demand): another one is placed, or the job waits and retries
+NOT_READY_WAIT_S = 60.0
+MAX_NOT_READY_RETRIES = 60
+_REPLACEABLE = {
+    "clips": c.PROVIDER_CLIPS,
+    "review": c.PROVIDER_REVIEW,
+    "conditioning": c.PROVIDER_CONDITIONING,
+    "video_encode": c.PROVIDER_VIDEO_ENCODE,
+    "audio_encode": c.PROVIDER_AUDIO_ENCODE,
+}
 _TRANSIENT = {"RUN_ACTIVE", "NODE_UNREACHABLE", "COMPONENT_NOT_READY", "DEVICE_BUSY"}
 # watchdog: a run stands still once none of its steps changed state and the running step sent no new preview for
 # this long; a training chunk allows three of its own steps plus loading, never less than the floor
@@ -145,13 +158,20 @@ class LoraTrainings:
 
     # -- creation and actions ------------------------------------------------------------------------------------
     async def create(self, body: Doc) -> Doc:
-        """A new job from sources, a direction and optional settings; it starts at once."""
+        """A new job from sources (or preference pairs), a direction and optional settings; it starts at once."""
         contracts.validate("LoraTrainingRequest", body, what="LoRA 訓練請求")
         options = _options(body.get("options") or {})
         tid = new_id()
         now = utc_now()
+        pairs = _pairs(body)
+        if pairs:
+            options["objective"] = plan.OBJECTIVE_FLOW_DPO
+        elif options.get("objective") == plan.OBJECTIVE_FLOW_DPO:
+            raise ComponentError(
+                "INVALID_ARGUMENT", "偏好訓練（flow_dpo）需要 pairs", status=422
+            )
         sources = []
-        for i, src in enumerate(body["sources"]):
+        for i, src in enumerate(body.get("sources") or []):
             sources.append(
                 {
                     "source_id": f"s{i + 1:02d}",
@@ -162,7 +182,7 @@ class LoraTrainings:
                     "file": dict(src["file"]),
                 }
             )
-        if not any(s["role"] == c.SOURCE_ROLES[0] for s in sources):
+        if not pairs and not any(s["role"] == c.SOURCE_ROLES[0] for s in sources):
             raise ComponentError(
                 "INVALID_ARGUMENT", "至少要有一支影片用來訓練", status=422
             )
@@ -179,6 +199,7 @@ class LoraTrainings:
             "progress": None,
             "options": options,
             "sources": sources,
+            **({"kind": "preference", "pairs": pairs} if pairs else {}),
             "placement": {},
             "runs": [],
             "attempts": {},
@@ -193,7 +214,11 @@ class LoraTrainings:
             "stopped_components": [],
             "events": [],
         }
-        event(job, "created", sources=len(sources))
+        event(
+            job,
+            "created",
+            **({"pairs": len(pairs)} if pairs else {"sources": len(sources)}),
+        )
         await self.save(job)
         self.wake.set()
         return job
@@ -247,6 +272,8 @@ class LoraTrainings:
         if job["status"] == "stopping":
             await self._stop_all(job)
             return
+        if job.get("hold_until") and _age_s(job["hold_until"]) < 0:
+            return  # waiting for a component before trying again
         try:
             await _PHASES[job["phase"]](self, job)
         except JobError as exc:
@@ -357,30 +384,34 @@ class LoraTrainings:
             await self._watchdog(job, key, phase, rec)
             return None
         if run["state"] != "succeeded":
-            job["attempts"][key] = int(job["attempts"].get(key, 0)) + 1
-            if rec.get("stalled"):
-                if phase != "train" and job["attempts"][key] <= MAX_STALL_RETRIES:
-                    event(job, "stall_retry", key=key)
-                    await self.save(job)
-                    return None
-                # a training chunk continues from its checkpoint through the auto-resume of the train phase
-                raise JobError(
-                    STALLED, "執行的進度停住太久，已停止", details={"key": key}
-                )
-            err = _step_error(run)
-            if (
-                err.get("code") in BUSY_CODES
-                and job["attempts"][key] <= MAX_BUSY_RETRIES
-            ):
-                event(job, "busy_retry", code=err.get("code"))
-                await self.save(job)
-                return None
-            raise JobError(
-                str(err.get("code") or run["state"].upper()),
-                str(err.get("message") or "run 沒有成功"),
-                details=err.get("details"),
-            )
+            await self._unsuccessful(job, key, phase, rec, run)
+            return None
         return run
+
+    async def _unsuccessful(
+        self, job: Doc, key: str, phase: str, rec: Doc, run: Doc
+    ) -> None:
+        """Count a failed attempt: retried (stalled, waiting for a component, busy device), else a JobError."""
+        job["attempts"][key] = int(job["attempts"].get(key, 0)) + 1
+        if rec.get("stalled"):
+            if phase != "train" and job["attempts"][key] <= MAX_STALL_RETRIES:
+                event(job, "stall_retry", key=key)
+                await self.save(job)
+                return
+            # a training chunk continues from its checkpoint through the auto-resume of the train phase
+            raise JobError(STALLED, "執行的進度停住太久，已停止", details={"key": key})
+        err = _step_error(run)
+        if err.get("code") == "COMPONENT_NOT_READY" and await self._not_ready(job, key):
+            return
+        if err.get("code") in BUSY_CODES and job["attempts"][key] <= MAX_BUSY_RETRIES:
+            event(job, "busy_retry", code=err.get("code"))
+            await self.save(job)
+            return
+        raise JobError(
+            str(err.get("code") or run["state"].upper()),
+            str(err.get("message") or "run 沒有成功"),
+            details=err.get("details"),
+        )
 
     async def _watchdog(self, job: Doc, key: str, phase: str, rec: Doc) -> None:
         """Stop a run whose progress stood still for longer than the phase allows (verified stop, then resumed)."""
@@ -430,6 +461,53 @@ class LoraTrainings:
                 span = step - (max(done) if done else 0)
                 step_s = max(step_s, float(seconds) / max(span, 1))
         return max(STALL_FLOOR_S, STALL_STEPS * step_s + STALL_LOAD_S)
+
+    async def _not_ready(self, job: Doc, key: str) -> bool:
+        """A step's component could not be called: place another one, else wait and retry (bounded)."""
+        if await self.replace_unusable(job):
+            job.pop("hold_until", None)
+        elif int(job["attempts"].get(key, 0)) <= MAX_NOT_READY_RETRIES:
+            job["hold_until"] = (
+                datetime.now(UTC) + timedelta(seconds=NOT_READY_WAIT_S)
+            ).isoformat()
+            if int(job["attempts"].get(key, 0)) == 1:
+                event(job, "waiting_component", key=key)
+        else:
+            return False
+        await self.save(job)
+        return True
+
+    async def replace_unusable(self, job: Doc) -> bool:
+        """Place another component for every phase whose component a run cannot call now (the trainer stays)."""
+        placement = job.get("placement") or {}
+        if not placement.get("train"):
+            return False
+        ds = await self._descriptors()
+        home = placement["train"][0]
+        moved = False
+        target = tuple(placement.get("target_encode") or ())
+        if target and not rq.callable_component(ds.get(target)):
+            # no other Node's encoder gives the same latents: the trainer encodes the targets itself
+            del placement["target_encode"]
+            event(
+                job,
+                "replaced_component",
+                phase="target_encode",
+                old=target[1],
+                new="trainer",
+            )
+            moved = True
+        for name, provider in _REPLACEABLE.items():
+            key = tuple(placement.get(name) or ())
+            if not key or rq.callable_component(ds.get(key)):
+                continue
+            pick = rq.find_component(ds, provider, prefer_node=home)
+            if pick is None or pick == key or not rq.callable_component(ds.get(pick)):
+                continue
+            placement[name] = list(pick)
+            event(job, "replaced_component", phase=name, old=key[1], new=pick[1])
+            moved = True
+        return moved
 
     async def _unblock(self, job: Doc, rec: Doc) -> None:
         """Stop an idle resident member of an exclusive group that keeps one of this job's steps waiting."""
@@ -492,8 +570,11 @@ class LoraTrainings:
                     code=exc.code,
                 )
 
-    async def _remove_eval_components(self, job: Doc) -> None:
-        """Delete the comparison DiTs this job defined (best effort: a loaded one unloads itself when idle)."""
+    async def _stop_eval_components(self, job: Doc, *, delete: bool = False) -> None:
+        """Stop this job's idle comparison DiTs; ``delete`` also removes their definitions.
+
+        Best effort: a busy one unloads itself when idle.
+        """
         for component in list((job.get("eval_components") or {}).keys()):
             for node in {str(k[0]) for k in job["placement"].get("register") or []}:
                 ds = await asyncio.to_thread(
@@ -505,6 +586,8 @@ class LoraTrainings:
                 if desc.get("state") == "ready" and not desc.get("active_call_id"):
                     with contextlib.suppress(ComponentError):
                         await self._control(node, component, "stop")
+                if not delete:
+                    continue
                 with contextlib.suppress(ComponentError):
                     await forward(
                         self.ctl,
@@ -513,6 +596,10 @@ class LoraTrainings:
                         f"/api/components/{quote(component, safe='')}",
                         what="比較用 DiT",
                     )
+
+    async def _remove_eval_components(self, job: Doc) -> None:
+        """Delete the comparison DiTs this job defined (after stopping the idle ones)."""
+        await self._stop_eval_components(job, delete=True)
 
     async def _stop_all(self, job: Doc) -> None:
         live = []
@@ -548,17 +635,27 @@ class LoraTrainings:
             )
         home = train[0]
         picks = {"train": train}
-        for name, provider in (
+        phases = [
             ("clips", c.PROVIDER_CLIPS),
             ("review", c.PROVIDER_REVIEW),
             ("conditioning", c.PROVIDER_CONDITIONING),
             ("video_encode", c.PROVIDER_VIDEO_ENCODE),
             ("audio_encode", c.PROVIDER_AUDIO_ENCODE),
-        ):
+        ]
+        if _preference(job):  # pairs are not reviewed: their prompts are the captions
+            phases = [p for p in phases if p[0] != "review"]
+        elif rq.cutout_enabled(job):
+            phases.append(("cutout", c.PROVIDER_CUTOUT))
+        for name, provider in phases:
             key = rq.find_component(ds, provider, prefer_node=home)
             if key is None:
                 raise JobError("COMPONENT_NOT_READY", f"沒有可用的元件：{provider}")
             picks[name] = key
+        # optional: target latents in the encode phase (else the trainer encodes them itself)
+        # the trainer's Node only: another GPU's FP32 encoder gives slightly different latents (not the same target)
+        target = rq.find_component(ds, c.PROVIDER_TARGET, node=home)
+        if target is not None and rq.callable_component(ds.get(target)):
+            picks["target_encode"] = target
         register = rq.all_components(ds, c.PROVIDER_REGISTER)
         if not register:
             raise JobError(
@@ -568,6 +665,9 @@ class LoraTrainings:
             "register": [list(k) for k in register]
         }
         job["te_parameters"] = await self._te_parameters(job)
+        for hit in await self._routes_on_trainer(job):
+            # such a comparison step waits for every training chunk: training and comparison cannot overlap
+            event(job, "route_on_trainer", **hit)
 
     async def _te_parameters(self, job: Doc) -> Doc:
         routes = job["options"].get("eval_routes") or []
@@ -587,6 +687,13 @@ class LoraTrainings:
 
     async def _phase_clips(self, job: Doc) -> None:
         await self._place(job)
+        if _preference(job):
+            await self._prepare_pairs(job)
+            return
+        if self._record(job, "clips") is None:
+            await self._prepare(job)
+            return
+        # a job that started with one cutting run (before cutting and review were pipelined) keeps that path
         key = tuple(job["placement"]["clips"])
         run = await self._run_once(
             job, "clips", "clips", lambda: rq.clips_request(job, key)
@@ -602,38 +709,92 @@ class LoraTrainings:
         event(job, "clips_done", kept=doc["counts"]["kept"])
         await self.save(job)
 
-    async def _phase_review(self, job: Doc) -> None:
-        key = tuple(job["placement"]["review"])
+    async def _prepare(self, job: Doc) -> None:
+        """Cutting and review in one pipelined run, then the selection."""
+        keys = {
+            "clips": tuple(job["placement"]["clips"]),
+            "review": tuple(job["placement"]["review"]),
+        }
+        if job["placement"].get("cutout"):
+            keys["cutout"] = tuple(job["placement"]["cutout"])
         run = await self._run_once(
-            job, "review", "review", lambda: rq.review_request(job, key)
+            job, "prepare", "clips", lambda: rq.prepare_request(job, keys)
         )
         if run is None:
             return
-        job["artifacts"]["reviews"] = run["steps"]["review"]["outputs"]["reviews"][
-            "file"
+        steps = run["steps"]
+        sids = [str(s["source_id"]) for s in job["sources"]]
+        # with cutout references the cutout step's document replaces the cutter's (same clips, other references)
+        cut = "cutout" if "cutout" in keys else "clips"
+        datasets = [
+            await artifacts.read_json(
+                self.ctl, steps[f"{cut}_{sid}"]["outputs"]["dataset"]["file"]
+            )
+            for sid in sids
         ]
+        reviews = [
+            await artifacts.read_json(
+                self.ctl, steps[f"review_{sid}"]["outputs"]["reviews"]["file"]
+            )
+            for sid in sids
+        ]
+        dataset = rq.merge_datasets(datasets)
+        job["artifacts"]["dataset"] = await asyncio.to_thread(
+            artifacts.write_json, self.ctl, dataset, meta={"role": "lora_dataset"}
+        )
+        job["artifacts"]["reviews"] = await asyncio.to_thread(
+            artifacts.write_json,
+            self.ctl,
+            rq.merge_reviews(reviews),
+            meta={"role": "lora_reviews"},
+        )
+        job["artifacts"]["silence"] = dataset["silence"]
+        job["dataset_summary"] = {
+            "sources": dataset["sources"],
+            "counts": dataset["counts"],
+        }
+        event(job, "clips_done", kept=dataset["counts"]["kept"])
         job["phase"] = "select"
         await self._select(job, reviewed=False)
         await self.save(job)
 
-    async def _select(self, job: Doc, *, reviewed: bool) -> None:
-        dataset = await artifacts.read_json(self.ctl, job["artifacts"]["dataset"])
-        reviews = (await artifacts.read_json(self.ctl, job["artifacts"]["reviews"]))[
-            "reviews"
-        ]
-        parsed = {k: v.get("parsed") for k, v in reviews.items() if v.get("parsed")}
-        edits = job.get("edits") or {}
-        o = job["options"]
-        opts = selection.SelectionOptions(
-            max_clips=int(o["max_clips"]),
-            max_source_share=float(o["max_source_share"]),
-            eval_count=int(o["eval_count"]),
-            seed=int(o["seed"]),
-            caption_prefix=str(o["caption_prefix"]),
-            dropped=frozenset(edits.get("dropped") or []),
-            edited_captions=dict(edits.get("captions") or {}),
+    async def _prepare_pairs(self, job: Doc) -> None:
+        """Cut both renders of every pair at the same windows, then take every complete pair for training."""
+        key = tuple(job["placement"]["clips"])
+        run = await self._run_once(
+            job, "pairs", "clips", lambda: rq.pairs_request(job, key)
         )
-        chosen = selection.select(dataset, parsed, opts)
+        if run is None:
+            return
+        file = run["steps"]["clips"]["outputs"]["dataset"]["file"]
+        dataset = await artifacts.read_json(self.ctl, file)
+        job["artifacts"]["dataset"] = file
+        job["artifacts"]["silence"] = dataset["silence"]
+        job["dataset_summary"] = {
+            "sources": dataset["sources"],
+            "counts": dataset["counts"],
+        }
+        event(job, "clips_done", kept=dataset["counts"]["kept"])
+        chosen = selection.preference(
+            dataset, {p["pair_id"]: p["prompt"] for p in job["pairs"]}
+        )
+        job["phase"] = "select"
+        self._take_selection(job, dataset, chosen, {})
+        if not job["train_clips"]:
+            raise JobError(
+                "INVALID_ARGUMENT", "沒有任何完整的偏好配對可以訓練", fatal=True
+            )
+        if job["options"]["review_before_training"]:
+            job["status"] = "review"
+            event(job, "waiting_review")
+        else:
+            self._start_training_phase(job)
+        await self.save(job)
+
+    def _take_selection(
+        self, job: Doc, dataset: Doc, chosen: Doc, reviews: Doc
+    ) -> None:
+        """Store a selection on the job: its summary, the clip rows, the training clips and the eval items."""
         by_id = {cl["clip_id"]: cl for cl in dataset["clips"]}
         job["selection"] = {
             "stats": chosen["stats"],
@@ -670,9 +831,79 @@ class LoraTrainings:
                 "prompt": p["prompt"],
                 "references": p["references"],
             }
-            for i, p in enumerate(o.get("eval_prompts") or [])
+            for i, p in enumerate(job["options"].get("eval_prompts") or [])
         ]
         job["eval_items"] = items
+
+    async def _phase_review(self, job: Doc) -> None:
+        key = tuple(job["placement"]["review"])
+        run = await self._run_once(
+            job, "review", "review", lambda: rq.review_request(job, key)
+        )
+        if run is None:
+            return
+        job["artifacts"]["reviews"] = run["steps"]["review"]["outputs"]["reviews"][
+            "file"
+        ]
+        job["phase"] = "select"
+        await self._select(job, reviewed=False)
+        await self.save(job)
+
+    async def _previous_selection(self, training_id: str) -> Doc:
+        """The train and held-out clips (with captions) and eval picks of an earlier job, for a reused selection."""
+        try:
+            prev = await asyncio.to_thread(self.store.get, training_id)
+        except ComponentError:
+            prev = {}
+        if not prev.get("train_clips"):
+            raise JobError(
+                "INVALID_ARGUMENT", "要重用選片的訓練工作不存在，或還沒選好片段"
+            )
+        return {
+            "train": [
+                {k: t.get(k) for k in ("clip_id", "caption", "loss_masks")}
+                for t in prev["train_clips"]
+            ],
+            "heldout": [
+                {
+                    "clip_id": r["clip_id"],
+                    "caption": r.get("caption") or "",
+                    "loss_masks": [],
+                }
+                for r in prev.get("clips") or []
+                if r.get("status") == "heldout"
+            ],
+            "eval": list((prev.get("selection") or {}).get("eval") or []),
+        }
+
+    async def _select(self, job: Doc, *, reviewed: bool) -> None:
+        dataset = await artifacts.read_json(self.ctl, job["artifacts"]["dataset"])
+        reviews = (await artifacts.read_json(self.ctl, job["artifacts"]["reviews"]))[
+            "reviews"
+        ]
+        parsed = {k: v.get("parsed") for k, v in reviews.items() if v.get("parsed")}
+        edits = job.get("edits") or {}
+        o = job["options"]
+        opts = selection.SelectionOptions(
+            max_clips=int(o["max_clips"]),
+            max_source_share=float(o["max_source_share"]),
+            eval_count=int(o["eval_count"]),
+            seed=int(o["seed"]),
+            caption_prefix=str(o["caption_prefix"]),
+            dropped=frozenset(edits.get("dropped") or []),
+            edited_captions=dict(edits.get("captions") or {}),
+        )
+        source = o.get("reuse_selection_from")
+        if source:
+            try:
+                chosen = selection.reuse(
+                    dataset, await self._previous_selection(str(source))
+                )
+            except ComponentError as exc:
+                raise JobError(exc.code, exc.message, details=exc.details) from exc
+        else:
+            chosen = selection.select(dataset, parsed, opts)
+        self._take_selection(job, dataset, chosen, reviews)
         if not job["train_clips"]:
             raise JobError(
                 "INVALID_ARGUMENT", "沒有任何片段通過篩選，無法訓練", fatal=True
@@ -711,7 +942,8 @@ class LoraTrainings:
     async def _phase_encode(self, job: Doc) -> None:
         keys = {
             k: tuple(job["placement"][k])
-            for k in ("conditioning", "video_encode", "audio_encode")
+            for k in ("conditioning", "video_encode", "audio_encode", "target_encode")
+            if job["placement"].get(k)
         }
         clips = job["train_clips"]
         if "silence_audio" not in job["artifacts"]:
@@ -743,14 +975,17 @@ class LoraTrainings:
                     await self.save(job)
                 return
             for i, cl in enumerate(batch):
+                steps = run["steps"]
                 job["encodings"][cl["clip_id"]] = {
-                    "conditioning": run["steps"][f"c{i}"]["outputs"]["conditioning"][
+                    "conditioning": steps[f"c{i}"]["outputs"]["conditioning"]["file"],
+                    "video_references": steps[f"v{i}"]["outputs"]["video_references"][
                         "file"
                     ],
-                    "video_references": run["steps"][f"v{i}"]["outputs"][
-                        "video_references"
-                    ]["file"],
-                }
+                } | (
+                    {"target": steps[f"t{i}"]["outputs"]["target"]["file"]}
+                    if f"t{i}" in steps
+                    else {}
+                )
             await self.save(job)
             return
         doc = {
@@ -765,6 +1000,9 @@ class LoraTrainings:
                     "video": cl["video"],
                     "loss_masks": cl["loss_masks"],
                     **job["encodings"][cl["clip_id"]],
+                    **(
+                        {"preference": cl["preference"]} if cl.get("preference") else {}
+                    ),
                 }
                 for cl in clips
             ],
@@ -779,38 +1017,64 @@ class LoraTrainings:
 
     async def _phase_train(self, job: Doc) -> None:
         t = job["training"]
+        background = await self._advance_background(job)
         ends = [e for e in t["chunk_ends"] if e > t["done_step"]]
         if t.get("stop_requested") or not ends:
+            if background:
+                return  # the final round starts once the early one, rendering elsewhere, is done
             self._begin_round(job, final=True)
             await self.save(job)
             return
         until = ends[0]
         key = f"train:{until}"
+        if t.get("hold") and self._record(job, key) is None:
+            return  # held before the next chunk: the GPU is free for other work until it is released
         train_key = tuple(job["placement"]["train"])
         try:
             run = await self._run_once(
                 job, key, "train", lambda: rq.train_request(job, train_key, until)
             )
         except JobError as exc:
-            if exc.details.get("status") in TRAINER_STOPS:
-                raise JobError(
-                    exc.code, exc.message, fatal=True, details=exc.details
-                ) from exc
-            if t.get("stop_requested"):
-                self._begin_round(job, final=True)
-                await self.save(job)
-                return
-            if (
-                t["auto_resumes"] < int(job["options"]["max_auto_resumes"])
-                and exc.code != "CANCELLED"
-            ):
-                t["auto_resumes"] += 1
-                event(job, "auto_resume", step=t["done_step"], code=exc.code)
-                await self.save(job)
-                return
-            raise
-        if run is None:
+            await self._chunk_failed(job, exc)
             return
+        if run is not None:
+            await self._chunk_finished(job, key, until, run)
+
+    async def _advance_background(self, job: Doc) -> bool:
+        """Move an early round that renders on other Nodes during training; True while it is unfinished."""
+        rounds = job["comparison"]["rounds"]
+        rnd = rounds[-1] if rounds else None
+        if rnd is None or not rnd.get("background") or rnd["status"] == "done":
+            return False
+        if not await self._advance_round(job, rnd):
+            return True
+        # the round's end is saved here: while a chunk runs, the training phase itself saves nothing
+        await self.save(job)
+        return False
+
+    async def _chunk_failed(self, job: Doc, exc: JobError) -> None:
+        """A chunk that did not finish: fatal trainer stop, the user's stop, an automatic resume, else a pause."""
+        t = job["training"]
+        if exc.details.get("status") in TRAINER_STOPS:
+            raise JobError(
+                exc.code, exc.message, fatal=True, details=exc.details
+            ) from exc
+        if t.get("stop_requested"):
+            self._begin_round(job, final=True)
+            await self.save(job)
+            return
+        if (
+            t["auto_resumes"] < int(job["options"]["max_auto_resumes"])
+            and exc.code != "CANCELLED"
+        ):
+            t["auto_resumes"] += 1
+            event(job, "auto_resume", step=t["done_step"], code=exc.code)
+            await self.save(job)
+            return
+        raise exc
+
+    async def _chunk_finished(self, job: Doc, key: str, until: int, run: Doc) -> None:
+        t = job["training"]
         out = run["steps"]["train"]["outputs"]
         report = out["report"]["value"]
         step = int(report["step"])
@@ -832,6 +1096,11 @@ class LoraTrainings:
             early = job["options"].get("early_compare_step")
             if early and step == int(early) and step < int(t["steps"]):
                 self._begin_round(job, final=False)
+                if await self._background_round(job):
+                    # the comparison DiTs are on other Nodes: training goes on while they render
+                    job["comparison"]["rounds"][-1]["background"] = True
+                    job["phase"] = "train"
+                    event(job, "compare_background", step=step)
         await self.save(job)
 
     # -- comparison -------------------------------------------------------------------------------------------
@@ -883,15 +1152,8 @@ class LoraTrainings:
 
     async def _phase_compare(self, job: Doc) -> None:
         rnd = job["comparison"]["rounds"][-1]
-        if rnd["candidate"] is None:
-            await self._register_candidate(job, rnd)
+        if not await self._advance_round(job, rnd):
             return
-        for route in rnd["routes"]:
-            if route["status"] in ("done", "skipped"):
-                continue
-            await self._compare_route(job, rnd, route)
-            return
-        rnd["status"] = "done"
         if rnd["final"]:
             job["phase"] = "decide"
             job["status"] = "review"
@@ -900,6 +1162,145 @@ class LoraTrainings:
         else:
             job["phase"] = "train"
         await self.save(job)
+
+    async def _advance_round(self, job: Doc, rnd: Doc) -> bool:
+        """Move the round's routes one step; True once the round is done.
+
+        Routes whose DiTs are on different Nodes or exclusive groups render in parallel; routes that share one
+        (their DiTs would replace each other in it) go one after another, a route's cells all before the next
+        route's, so the DiT is not swapped between cells. Every pair of a route is on the same device and seed, so
+        the order does not change a pair's result.
+        """
+        if rnd["candidate"] is None:
+            await self._register_candidate(job, rnd)
+            return False
+        if "residents" not in rnd:
+            rnd["residents"] = await self._route_residents(job)
+        for route in await self._routes_to_move(job, rnd):
+            await self._compare_route(job, rnd, route)
+        if any(r["status"] not in ("done", "skipped") for r in rnd["routes"]):
+            return False
+        if rnd["status"] != "done":
+            rnd["status"] = "done"
+            event(job, "compare_done", step=rnd["step"])
+            await self._end_round(job, rnd)
+        return True
+
+    async def _end_round(self, job: Doc, rnd: Doc) -> None:
+        """After a round: free the DiT groups at once, start what this job stopped, say which resident is gone.
+
+        The job's comparison DiTs are stopped (not left for their idle unload), so the group they hold is free for
+        the Node's own DiT again; a resident the job stopped is started again here, every round, not only at the
+        end of the job. A resident that was loaded in a route's group when the round started and is not now,
+        without this job having stopped it, is only reported (``resident_displaced``): who restarts it is the
+        installation's policy.
+        """
+        await self._stop_eval_components(job)
+        await self._restore_components(job)
+        ours = {
+            (str(i["node_id"]).lower(), str(i["component_id"]))
+            for i in job.get("stopped_components") or []
+        }
+        now = {tuple(k) for k in await self._route_residents(job)}
+        for node, component in rnd.get("residents") or []:
+            key = (str(node), str(component))
+            if key not in now and key not in ours:
+                event(
+                    job, "resident_displaced", component_id=component, step=rnd["step"]
+                )
+
+    async def _route_residents(self, job: Doc) -> list[list[str]]:
+        """[node, component] of every loaded resident member of the exclusive groups the job's route DiTs use."""
+        ds = await self._descriptors()
+        groups: set[tuple[str, str]] = set()
+        for spec in job["options"].get("eval_routes") or []:
+            try:
+                template = rq.annotate(
+                    await asyncio.to_thread(
+                        self.ctl.pipelines.get, spec["pipeline_id"]
+                    ),
+                    ds,
+                )
+            except ComponentError:
+                continue
+            dit = rq.dit_step_of(template)
+            desc = ds.get((str(dit["node_id"]).lower(), str(dit["component_id"]))) or {}
+            if desc.get("exclusive_group"):
+                groups.add((str(dit["node_id"]).lower(), str(desc["exclusive_group"])))
+        return sorted(
+            [node, component]
+            for (node, component), desc in ds.items()
+            if (node, str(desc.get("exclusive_group") or "")) in groups
+            and not is_on_demand(desc)
+            and desc.get("state") in ("loading", "ready", "busy")
+        )
+
+    async def _routes_to_move(self, job: Doc, rnd: Doc) -> list[Doc]:
+        """One unfinished route per DiT lane (Node + exclusive group): the one with a cell in flight, else the first."""
+        ds = await self._descriptors()
+        lanes: dict[tuple[str, str], list[Doc]] = {}
+        for route in rnd["routes"]:
+            if route["status"] in ("done", "skipped"):
+                continue
+            spec = next(
+                (
+                    r
+                    for r in job["options"]["eval_routes"]
+                    if r["route_id"] == route["route_id"]
+                ),
+                None,
+            )
+            lane = (str(route["route_id"]), "")
+            if spec is not None:
+                template = rq.annotate(
+                    await asyncio.to_thread(
+                        self.ctl.pipelines.get, spec["pipeline_id"]
+                    ),
+                    ds,
+                )
+                dit = rq.dit_step_of(template)
+                key = (str(dit["node_id"]).lower(), str(dit["component_id"]))
+                desc = ds.get(key) or {}
+                lane = (
+                    key[0],
+                    str(desc.get("exclusive_group") or _group(desc) or key[1]),
+                )
+            lanes.setdefault(lane, []).append(route)
+        moving = []
+        for routes in lanes.values():
+            # stay on the route that is under way (a cell in flight, else any cell started), so the DiT is not swapped
+            routes.sort(key=_route_progress)
+            moving.append(routes[0])
+        return moving
+
+    async def _background_round(self, job: Doc) -> bool:
+        """Whether the newest early round can render while training goes on (no route touches the trainer)."""
+        rnd = job["comparison"]["rounds"][-1]
+        if rnd["final"] or not job["options"].get("eval_routes"):
+            return False
+        return not await self._routes_on_trainer(job)
+
+    async def _routes_on_trainer(self, job: Doc) -> list[Doc]:
+        """Comparison steps that would wait for the trainer: a DiT on its Node, or any step in its resource group.
+
+        A comparison DiT and the trainer share the Node's exclusive DiT group, and a Node runs one call per
+        resource group at a time, so such a step waits for the training chunk to end.
+        """
+        ds = await self._descriptors()
+        trainer = tuple(job["placement"]["train"])
+        trainer_group = (trainer[0], _group(ds.get(trainer)))
+        found = []
+        for spec in job["options"].get("eval_routes") or []:
+            template = rq.annotate(
+                await asyncio.to_thread(self.ctl.pipelines.get, spec["pipeline_id"]), ds
+            )
+            dit = rq.dit_step_of(template)
+            for step in template["pipeline"]["steps"]:
+                key = (str(step["node_id"]).lower(), str(step["component_id"]))
+                same_group = (key[0], _group(ds.get(key))) == trainer_group
+                if same_group or (step is dit and key[0] == trainer[0]):
+                    found.append({"route_id": spec["route_id"], "component_id": key[1]})
+        return found
 
     async def _register_candidate(self, job: Doc, rnd: Doc) -> None:
         step = int(rnd["step"])
@@ -976,6 +1377,12 @@ class LoraTrainings:
         if base is None or manifest_path is None:
             route.update(status="skipped", error="no_component")
             return
+        # a DiT that takes per-call LoRA strengths keeps one definition (the LoRA at 1) for every cell of the round;
+        # each cell sets its strength (0 leaves the LoRA out: the route's own DiT) without loading the DiT again
+        per_call = "lora_scales" in (
+            (base.get("parameters_schema") or {}).get("properties") or {}
+        )
+        lora_id = f"{job['job_key']}-step{int(rnd['step']):05d}"
         for strength, cell in route["cells"].items():
             if cell["state"] == "done":
                 continue
@@ -991,7 +1398,7 @@ class LoraTrainings:
                     base,
                     component_id=eval_key[1],
                     manifest_path=manifest_path,
-                    strength=s,
+                    strength=1.0 if per_call else s,
                 )
             except ComponentError as exc:
                 route.update(status="skipped", error=exc.code)
@@ -1006,13 +1413,14 @@ class LoraTrainings:
                 job,
                 key,
                 "compare",
-                lambda eval_key=eval_key, label=label: rq.render_request(
+                lambda eval_key=eval_key, label=label, s=s: rq.render_request(
                     job,
                     template,
                     items=job["eval_items"],
                     dit=eval_key,
                     route=spec,
                     label=label,
+                    dit_parameters={"lora_scales": {lora_id: s}} if per_call else None,
                 ),
             )
             if run is None:
@@ -1116,6 +1524,19 @@ class LoraTrainings:
         del job  # nothing left to do
 
 
+def _route_progress(route: Doc) -> int:
+    """0 = a cell in flight, 1 = some cell started or done, 2 = not started (sort key; the order is kept otherwise)."""
+    states = [c["state"] for c in route["cells"].values()]
+    if any(st in ("running", "waiting") for st in states):
+        return 0
+    return 1 if any(st != "pending" for st in states) else 2
+
+
+def _group(desc: Doc | None) -> str:
+    """A component's resource group (one call at a time per group on a Node)."""
+    return str(((desc or {}).get("device") or {}).get("resource_group") or "")
+
+
 def _age_s(stamp: str) -> float:
     try:
         then = datetime.fromisoformat(stamp)
@@ -1156,9 +1577,40 @@ def _clip_rows(dataset: Doc, chosen: Doc, reviews: Doc) -> list[Doc]:
                 "sheet": clip.get("sheet"),
                 "start_seconds": clip.get("start_seconds"),
                 "masks": sorted({str(m.get("reason")) for m in masks}),
+                **(
+                    {"preference": dict(clip["preference"])}
+                    if clip.get("preference")
+                    else {}
+                ),
             }
         )
     return rows
+
+
+def _preference(job: Doc) -> bool:
+    return job.get("kind") == "preference"
+
+
+def _pairs(body: Doc) -> list[Doc]:
+    """The request's preference pairs with ids, or [] (a plain job); a request has sources or pairs, not both."""
+    raw = body.get("pairs") or []
+    if bool(raw) == bool(body.get("sources")):
+        raise ComponentError(
+            "INVALID_ARGUMENT", "訓練請求需要 sources 或 pairs 其中一個", status=422
+        )
+    return [
+        {
+            "pair_id": f"p{i + 1:04d}",
+            "label": str(p.get("label") or f"配對 {i + 1}")[
+                :120
+            ],  # i18n-ignore: stored default name
+            "prompt": str(p["prompt"]),
+            "references": [dict(r) for r in p["references"]],
+            "preferred": dict(p["preferred"]),
+            "rejected": dict(p["rejected"]),
+        }
+        for i, p in enumerate(raw)
+    ]
 
 
 def _options(raw: Doc) -> Doc:
@@ -1168,6 +1620,8 @@ def _options(raw: Doc) -> Doc:
         "strengths": list(plan.DEFAULT_STRENGTHS),
         "early_compare_step": 150,
         "eval_count": 3,
+        "review_batch_size": 8,
+        "reuse_selection_from": None,
         "eval_prompts": [],
         "eval_routes": [],
         "eval_width": 1280,
@@ -1181,6 +1635,14 @@ def _options(raw: Doc) -> Doc:
         "allow_replace_idle_dit": True,
         "train_node_id": None,
         "max_auto_resumes": 3,
+        "objective": plan.OBJECTIVE_FLOW,
+        # reference stills: None = the cutter's defaults (nearest other shot, any scene)
+        "reference_min_gap": None,
+        "reference_max_scene_overlap": None,
+        # None = off; N = whole-character cutouts (media.lora_cutout) from the nearest N candidate shots per side
+        "reference_cutout_candidates": None,
+        "dpo_beta": plan.DPO_BETA,
+        "pair_windows": 3,
         **{
             k: plan.DEFAULTS[k]
             for k in ("rank", "alpha", "learning_rate", "sigma_min", "chunk_steps")
@@ -1210,14 +1672,36 @@ async def _act_cancel(self: LoraTrainings, job: Doc, body: Doc) -> None:
 
 
 async def _act_resume(self: LoraTrainings, job: Doc, body: Doc) -> None:
-    del self, body
+    del body
     if job["status"] != "paused":
         raise ComponentError("STATE_CONFLICT", "只有暫停的訓練工作可以繼續", status=409)
+    await self.replace_unusable(job)
+    job.pop("hold_until", None)
     job["status"] = "running"
     job["error"] = None
     if job.get("training"):
         job["training"]["auto_resumes"] = 0
     event(job, "resumed")
+
+
+async def _act_hold_training(self: LoraTrainings, job: Doc, body: Doc) -> None:
+    """Do not start the next training chunk until released (a running chunk goes on)."""
+    del self, body
+    if job.get("training") is None or job["status"] not in ("running", "paused"):
+        raise ComponentError(
+            "STATE_CONFLICT", "只有訓練中的工作可以暫緩下一段", status=409
+        )
+    job["training"]["hold"] = True
+    event(job, "training_held", step=job["training"]["done_step"])
+
+
+async def _act_release_training(self: LoraTrainings, job: Doc, body: Doc) -> None:
+    """Let a held job start its next training chunk."""
+    del self, body
+    if not (job.get("training") or {}).get("hold"):
+        raise ComponentError("STATE_CONFLICT", "這個工作沒有暫緩訓練", status=409)
+    job["training"]["hold"] = False
+    event(job, "training_released", step=job["training"]["done_step"])
 
 
 async def _act_stop_training(self: LoraTrainings, job: Doc, body: Doc) -> None:
@@ -1262,6 +1746,8 @@ _ACTIONS = {
     "cancel": _act_cancel,
     "resume": _act_resume,
     "stop_training": _act_stop_training,
+    "hold_training": _act_hold_training,
+    "release_training": _act_release_training,
     "decide": _act_decide,
 }
 _PHASES = {

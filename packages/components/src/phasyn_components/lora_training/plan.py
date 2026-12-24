@@ -30,6 +30,8 @@ DEFAULTS: dict[str, Any] = {
     "chunk_steps": 150,
 }
 STEP_ROUND = 50
+OBJECTIVE_FLOW, OBJECTIVE_FLOW_DPO = "flow", "flow_dpo"
+DPO_BETA = 500.0
 MAX_RANK = 128
 STEPS_PER_CLIP = 2.5
 MIN_STEPS, MAX_STEPS = 300, 1200
@@ -148,6 +150,10 @@ def training_parameters(
     out.update({k: v for k, v in options.items() if k in DEFAULTS and v is not None})
     steps = options.get("steps")
     out["steps"] = int(steps) if steps else default_steps(train_clips)
+    if options.get("objective") == OBJECTIVE_FLOW_DPO:
+        # only a preference job sends these, so a plain job's training call keeps its parameters
+        out["objective"] = OBJECTIVE_FLOW_DPO
+        out["dpo_beta"] = float(options.get("dpo_beta") or DPO_BETA)
     if not 1 <= out["rank"] <= MAX_RANK:
         raise ComponentError("INVALID_ARGUMENT", "rank 必須介於 1 與 128")
     if not 0 <= float(out["sigma_min"]) < 1:
@@ -158,6 +164,9 @@ def training_parameters(
 __all__ = [
     "DEFAULTS",
     "DEFAULT_STRENGTHS",
+    "DPO_BETA",
+    "OBJECTIVE_FLOW",
+    "OBJECTIVE_FLOW_DPO",
     "PEFT_TARGETS",
     "SAMPLING_STEPS",
     "check_strengths",

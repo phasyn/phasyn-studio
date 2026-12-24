@@ -279,7 +279,11 @@ class OnDemand:
             return Fail(offline)
         label = self.ctl.catalog.label(plan.node_id)
         url = f"{endpoint}/api/components/{quote(plan.component_id, safe='')}/control"
-        body = {"action": "start", "replace_exclusive": replace}
+        # an automatic replacement only ever stops idle on-demand members: the Node refuses it when a resident is
+        # loaded, so a stale catalog view cannot stop a resident component
+        body: dict[str, Any] = {"action": "start", "replace_exclusive": replace}
+        if replace:
+            body["keep_resident"] = True
         try:
             resp = await self.ctl.http.post(url, json=body, timeout=FORWARD_TIMEOUT)
         except httpx.HTTPError as exc:

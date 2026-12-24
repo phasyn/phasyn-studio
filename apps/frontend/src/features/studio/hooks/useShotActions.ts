@@ -31,9 +31,9 @@ export interface ShotActions {
    * (加入時間軸 places one where it is wanted), so trying a variation never lengthens the film, and a notice says so.
    * The copies' ids; none when the project cannot hold them all (a warning says why).
    */
-  duplicateAll: (shotIds: readonly string[]) => string[];
-  /** Duplicate one shot (duplicateAll) and select the copy; null when it cannot be made. */
-  duplicate: (shotId: string) => string | null;
+  duplicateAll: (shotIds: readonly string[], withTake?: boolean) => string[];
+  /** Duplicate one shot (duplicateAll; withTake false: without its take, a new file of its own) and select the copy; null when it cannot be made. */
+  duplicate: (shotId: string, withTake?: boolean) => string | null;
   /** One place earlier (-1) or later (1) in the film. */
   move: (shotId: string, delta: -1 | 1) => boolean;
   /** In front of or behind another shot in the film (drag and drop). */
@@ -47,14 +47,14 @@ export function useShotActions(): ShotActions {
   const editor = useEditor();
   const { project, timeline, dispatch, notify, selectShot, selectedShotId, setMonitorMode, playhead } = editor;
   const placed = () => filmOrder(project, timeline).placed;
-  const duplicateAll = (shotIds: readonly string[]): string[] => {
+  const duplicateAll = (shotIds: readonly string[], withTake = true): string[] => {
     const sources = shotIds.filter((shotId) => project.shots.some((shot) => shot.shot_id === shotId));
     if (sources.length === 0) return [];
     if (project.shots.length + sources.length > MAX_SHOTS) {
       notify({ tone: "warning", title: t("鏡頭已達上限 {maxShots} 個", { maxShots: MAX_SHOTS }) });
       return [];
     }
-    const copies = sources.map((shotId) => ({ shotId, newShotId: localId("s"), newTakeId: localId("t") }));
+    const copies = sources.map((shotId) => ({ shotId, newShotId: localId("s"), ...(withTake ? { newTakeId: localId("t") } : {}) }));
     for (const copy of copies) dispatch({ type: "duplicateShot", ...copy });
     notify({ tone: "success", title: t("已複製 {count} 個鏡頭", { count: copies.length }), detail: t("複本不在時間軸上；要放進影片時，在鏡頭的選單選「加入時間軸」。") });
     return copies.map((copy) => copy.newShotId);
@@ -79,8 +79,8 @@ export function useShotActions(): ShotActions {
       return settings.changes;
     },
     duplicateAll,
-    duplicate(shotId) {
-      const [copy] = duplicateAll([shotId]);
+    duplicate(shotId, withTake = true) {
+      const [copy] = duplicateAll([shotId], withTake);
       if (copy === undefined) return null;
       selectShot(copy, { fromClip: true });
       return copy;

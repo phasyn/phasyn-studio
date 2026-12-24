@@ -5,7 +5,7 @@ import { t } from "@/i18n";
 import { formatList } from "@/i18n/format";
 import { cn } from "@/lib/cn";
 import { isRecord } from "@/lib/json";
-import { ROLE_LABEL, sources, trainingView } from "./model";
+import { pairs, ROLE_LABEL, sources, trainingView } from "./model";
 
 const PLACEMENT_LABEL: Record<string, string> = {
   clips: t("切片段"),
@@ -29,6 +29,8 @@ const PARAM_LABEL: Record<string, string> = {
   checkpoint_seconds: t("存檔間隔（秒）"),
   chunk_steps: t("每段步數"),
   seed: t("seed"),
+  objective: t("訓練目標"),
+  dpo_beta: t("DPO beta"),
 };
 
 function componentNames(key: unknown): string {
@@ -36,6 +38,37 @@ function componentNames(key: unknown): string {
   const list: unknown[] = key;
   const pairs: unknown[] = Array.isArray(list[0]) ? list : [list];
   return formatList(pairs.map((pair) => (Array.isArray(pair) ? String(pair[1]) : "")));
+}
+
+function reviewBatch(job: LoraTraining): number {
+  const options: unknown = job.options;
+  const value = isRecord(options) ? options["review_batch_size"] : undefined;
+  return typeof value === "number" ? value : 1;
+}
+
+function referenceRule(job: LoraTraining): string | null {
+  const options: unknown = job.options;
+  if (!isRecord(options)) return null;
+  const gap = options["reference_min_gap"];
+  const overlap = options["reference_max_scene_overlap"];
+  if (typeof gap !== "number" && typeof overlap !== "number") return null;
+  return t("至少相隔 {gap} 個鏡頭；與片段的色彩重疊至多 {overlap}", {
+    gap: typeof gap === "number" ? gap : 1,
+    overlap: typeof overlap === "number" ? overlap : 1,
+  });
+}
+
+function referenceCutout(job: LoraTraining): string | null {
+  const options: unknown = job.options;
+  const value = isRecord(options) ? options["reference_cutout_candidates"] : undefined;
+  if (typeof value !== "number") return null;
+  return t("有完整角色的鏡頭去背貼白底（每側檢查最近 {count} 個）；沒有時用上一列的規則", { count: value });
+}
+
+function reusedFrom(job: LoraTraining): string | null {
+  const options: unknown = job.options;
+  const value = isRecord(options) ? options["reuse_selection_from"] : undefined;
+  return typeof value === "string" && value !== "" ? value : null;
 }
 
 function Row({ label, value }: { label: string; value: string }) {
@@ -52,10 +85,17 @@ export function SettingsTab({ job }: { job: LoraTraining }) {
   const placement = isRecord(job.placement) ? job.placement : {};
   return (
     <div className="mx-auto grid w-full max-w-4xl gap-4">
-      <section className={cn(CARD, "grid gap-2 p-4")}>
-        <h2 className={PANEL_TITLE}>{t("影片")}</h2>
-        <dl>{sources(job).map((s) => <Row key={s.source_id} label={ROLE_LABEL[s.role]} value={s.label} />)}</dl>
-      </section>
+      {pairs(job).length > 0 ? (
+        <section className={cn(CARD, "grid gap-2 p-4")}>
+          <h2 className={PANEL_TITLE}>{t("偏好配對（{count} 組）", { count: pairs(job).length })}</h2>
+          <dl>{pairs(job).map((p) => <Row key={p.pair_id} label={p.label} value={p.prompt} />)}</dl>
+        </section>
+      ) : (
+        <section className={cn(CARD, "grid gap-2 p-4")}>
+          <h2 className={PANEL_TITLE}>{t("影片")}</h2>
+          <dl>{sources(job).map((s) => <Row key={s.source_id} label={ROLE_LABEL[s.role]} value={s.label} />)}</dl>
+        </section>
+      )}
       <section className={cn(CARD, "grid gap-2 p-4")}>
         <h2 className={PANEL_TITLE}>{t("訓練參數")}</h2>
         {view === null ? (
@@ -70,6 +110,11 @@ export function SettingsTab({ job }: { job: LoraTraining }) {
           {Object.entries(placement).map(([phase, key]) => (
             <Row key={phase} label={PLACEMENT_LABEL[phase] ?? phase} value={componentNames(key)} />
           ))}
+          {/* jobs from before the option reviewed one sheet at a time */}
+          <Row label={t("自動反推每批張數")} value={String(reviewBatch(job))} />
+          {reusedFrom(job) === null ? null : <Row label={t("重用選片自")} value={reusedFrom(job) ?? ""} />}
+          {referenceRule(job) === null ? null : <Row label={t("參考圖取自")} value={referenceRule(job) ?? ""} />}
+          {referenceCutout(job) === null ? null : <Row label={t("參考圖去背")} value={referenceCutout(job) ?? ""} />}
         </dl>
       </section>
     </div>

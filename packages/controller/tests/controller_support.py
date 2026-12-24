@@ -207,6 +207,9 @@ class FakeNode:
         self.storage_cleans: list[dict[str, Any]] = []
         # The Node's work-directory state (StorageWork) its inventory reports; None = an older Node without it
         self.storage_work: dict[str, Any] | None = None
+        # component_id -> the effective load its calls report (None: the call's settings carry no load)
+        self.loaded_load: dict[str, dict[str, Any]] = {}
+        self.model_identity: dict[str, Any] = {"model": "fake"}
         self.app = self._build()
 
     def gate(self, name: str) -> asyncio.Event:
@@ -331,6 +334,25 @@ class FakeNode:
                 )
             )
 
+    def _outputs(
+        self, component_id: str, body: dict[str, Any]
+    ) -> dict[str, TypedValue]:
+        """A succeeded call's outputs: ``produce``, ``produce_file`` (a new file on every call, its bytes a function
+        of the inputs and parameters) or the ``value`` input echoed back."""
+        params = body["parameters"]
+        if params.get("produce"):
+            return self.produce(component_id)
+        if params.get("produce_file"):
+            data = json.dumps(
+                {"inputs": body["inputs"], "parameters": params}, sort_keys=True
+            ).encode()
+            ref = self.publish_file(data, "application/json", {"kind": "test"})
+            return {"value": {"type_id": TYPE, "file": ref}}
+        return {
+            "value": body["inputs"].get("value")
+            or {"type_id": TYPE, "value": component_id}
+        }
+
     def _mount_invoke(self, app: FastAPI) -> None:
         @app.post("/api/components/{component_id}/invoke")
         async def invoke(component_id: str, request: Request) -> Response:
@@ -378,16 +400,15 @@ class FakeNode:
             if params.get("fail") and state == "succeeded":
                 state = "failed"
                 error = {"code": "GPU_OOM", "message": "假 Node：測試用失敗"}
-            outputs = {}
-            if state == "succeeded" and params.get("produce"):
-                outputs = self.produce(component_id)
-            elif state == "succeeded":
-                outputs = {
-                    "value": body["inputs"].get("value")
-                    or {"type_id": TYPE, "value": component_id}
-                }
+            outputs = self._outputs(component_id, body) if state == "succeeded" else {}
             rid = str(uuid.uuid4())
             record["recording_id"] = rid
+            load = self.loaded_load.get(component_id)
+            effective = (
+                body["parameters"]
+                if load is None
+                else {"load": load, "parameters": body["parameters"]}
+            )
             result = {
                 "call_id": body["call_id"],
                 "recording_id": rid,
@@ -395,12 +416,12 @@ class FakeNode:
                 "outputs": outputs,
                 "settings": effective_context(
                     requested=body["parameters"],
-                    effective=body["parameters"],
+                    effective=effective,
                     observed={},
                     stored_revision=1,
                     loaded_revision=body["required_loaded_revision"],
                     expanded_parts={},
-                    model_identity={"model": "fake"},
+                    model_identity=self.model_identity,
                     runtime_identity={"kind": "test"},
                 ),
                 "error": error,

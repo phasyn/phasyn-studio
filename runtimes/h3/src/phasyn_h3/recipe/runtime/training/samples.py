@@ -40,6 +40,7 @@ def assemble(  # noqa: PLR0913 - every input of one sample
     target_audio: Any,
     loss_masks: Sequence[Mapping[str, Any]],
     out: Path,
+    preference: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write one sample file and return its metadata.
 
@@ -80,6 +81,12 @@ def assemble(  # noqa: PLR0913 - every input of one sample
         "loss_masks": [dict(m) for m in loss_masks],
         "conditioning_payload_sha256": cond_manifest["payload"]["sha256"],
     }
+    if preference is not None:
+        # a preference-pair sample: {"pair": id, "side": "win" | "lose"}
+        meta["preference"] = {
+            "pair": str(preference["pair"]),
+            "side": str(preference["side"]),
+        }
     tmp = out.with_suffix(".part")
     save_file(
         tensors, str(tmp), metadata={SAMPLE_KEY: json.dumps(meta, ensure_ascii=False)}
@@ -264,26 +271,35 @@ def timestep_plans(
     )
 
 
-def flow_loss(  # noqa: PLR0913, PLR0917 - one training forward
-    rt: types.SimpleNamespace,
-    model: Any,
-    prep: types.SimpleNamespace,
-    plan: Any,
-    slot: Any,
-    sigma: tuple[float, float],
-    gen: Any,
-    audio_weight: float,
-) -> tuple[Any, dict[str, float]]:
-    """Velocity regression on the noised target rows; masked video tokens weigh zero."""
+def _noise(
+    rt: types.SimpleNamespace, prep: types.SimpleNamespace, gen: Any
+) -> tuple[Any, Any]:
     torch = rt.torch
-    F = torch.nn.functional  # noqa: N806 - the conventional name
-    sv, sa = sigma
     eps_v = torch.randn(
         prep.x0_v.shape, generator=gen, device=prep.x0_v.device, dtype=torch.float32
     )
     eps_a = torch.randn(
         prep.x0_a.shape, generator=gen, device=prep.x0_a.device, dtype=torch.float32
     )
+    return eps_v, eps_a
+
+
+def velocity_error(  # noqa: PLR0913, PLR0917 - one training forward
+    rt: types.SimpleNamespace,
+    model: Any,
+    prep: types.SimpleNamespace,
+    plan: Any,
+    slot: Any,
+    sigma: tuple[float, float],
+    noise: tuple[Any, Any],
+) -> tuple[Any, Any, Any]:
+    """(video error, audio error, video zero-prediction error) of the model on the noised target rows.
+
+    The video error is the token-weighted mean squared velocity error (masked tokens weigh zero).
+    """
+    F = rt.torch.nn.functional  # noqa: N806 - the conventional name
+    sv, sa = sigma
+    eps_v, eps_a = noise
     video = prep.video_base.clone()
     audio = prep.audio_base.clone()
     video[prep.branch.video_target_slice] = (1.0 - sv) * prep.x0_v + sv * eps_v
@@ -295,26 +311,95 @@ def flow_loss(  # noqa: PLR0913, PLR0917 - one training forward
     v_audio = v_audio[prep.branch.audio_target_slice]
     tgt_v, tgt_a = prep.x0_v - eps_v, prep.x0_a - eps_a
     if prep.w_v is None:
-        loss_v = F.mse_loss(v_video.float(), tgt_v)
+        err_v = F.mse_loss(v_video.float(), tgt_v)
     else:
-        loss_v = (
+        err_v = (
             (v_video.float() - tgt_v).pow(2).mean(dim=-1) * prep.w_v
         ).sum() / prep.w_v.sum().clamp_min(1.0)
-    loss_a = F.mse_loss(v_audio.float(), tgt_a)
+    return err_v, F.mse_loss(v_audio.float(), tgt_a), tgt_v.pow(2).mean()
+
+
+def flow_loss(  # noqa: PLR0913, PLR0917 - one training forward
+    rt: types.SimpleNamespace,
+    model: Any,
+    prep: types.SimpleNamespace,
+    plan: Any,
+    slot: Any,
+    sigma: tuple[float, float],
+    gen: Any,
+    audio_weight: float,
+) -> tuple[Any, dict[str, float]]:
+    """Velocity regression on the noised target rows; masked video tokens weigh zero."""
+    loss_v, loss_a, zero = velocity_error(
+        rt, model, prep, plan, slot, sigma, _noise(rt, prep, gen)
+    )
     stats = {
         "loss_v": float(loss_v.detach()),
         "loss_a": float(loss_a.detach()),
-        "v_zero_loss": float(tgt_v.pow(2).mean()),
+        "v_zero_loss": float(zero),
     }
     return loss_v + audio_weight * loss_a, stats
 
 
+def flow_dpo_loss(  # noqa: PLR0913, PLR0917 - one preference pair
+    rt: types.SimpleNamespace,
+    model: Any,
+    preps: tuple[types.SimpleNamespace, types.SimpleNamespace],
+    plans: tuple[Any, Any],
+    slots: tuple[Any, Any],
+    sigma: tuple[float, float],
+    gen: Any,
+    *,
+    beta: float,
+    audio_weight: float,
+    disabled: Any,
+) -> tuple[Any, dict[str, float]]:
+    """Flow-DPO with a constant beta on one (preferred, rejected) pair.
+
+    Both samples get the same window, timestep and noise. The reference is the frozen base (``disabled`` is a
+    context manager that switches the LoRA off) and is run without gradients. The loss is
+    ``-log sigmoid(-beta * ((e_w - e_w_ref) - (e_l - e_l_ref)))`` on the velocity errors ``e``: it falls when the
+    LoRA lowers the error on the preferred sample, relative to the reference, more than on the rejected one.
+    A timestep-dependent beta is not used: on rectified flow it over-weights the noisiest steps.
+    """
+    torch = rt.torch
+    win, lose = preps
+    if tuple(win.x0_v.shape) != tuple(lose.x0_v.shape):
+        raise ValueError(
+            "the two samples of a preference pair must have the same latent shape"
+        )
+    noise = _noise(rt, win, gen)
+
+    def err(p: types.SimpleNamespace, plan: Any, slot: Any) -> Any:
+        e_v, e_a, _ = velocity_error(rt, model, p, plan, slot, sigma, noise)
+        return e_v + audio_weight * e_a
+
+    with torch.no_grad(), disabled():
+        ref_w = err(win, plans[0], slots[0])
+        ref_l = err(lose, plans[1], slots[1])
+    pol_w = err(win, plans[0], slots[0])
+    pol_l = err(lose, plans[1], slots[1])
+    margin = -((pol_w - ref_w) - (pol_l - ref_l))
+    loss = -torch.nn.functional.logsigmoid(beta * margin)
+    stats = {
+        "loss_win": float(pol_w.detach()),
+        "loss_lose": float(pol_l.detach()),
+        "ref_win": float(ref_w),
+        "ref_lose": float(ref_l),
+        "margin": float(margin.detach()),
+        "reward_acc": float(margin.detach() > 0),
+    }
+    return loss, stats
+
+
 __all__ = [
     "assemble",
+    "flow_dpo_loss",
     "flow_loss",
     "load",
     "prepare",
     "read_meta",
     "timestep_plans",
+    "velocity_error",
     "window",
 ]

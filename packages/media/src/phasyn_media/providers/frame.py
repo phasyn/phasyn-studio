@@ -1,4 +1,4 @@
-"""``media.frame``：從影片取出一個實際解碼的影格存成 PNG（Studio 鏡頭連續性；x-phasyn-extension）.
+"""``media.frame`` 從影片取出實際解碼的影格存成 PNG（Studio 鏡頭連續性與分鏡）.
 
 - ``position``：first=第 0 幀；last=最後一個「可解碼」的影格；index=``frame_index``（0 起，呈現順序）。
 - 先以 ffprobe ``-count_frames`` 實際解碼計數（不採用容器標頭的 nb_frames，也不用時長×fps 估算），再以
@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ from ._failure import media_failure
 
 
 POSITIONS = ("first", "last", "index", "time_us")
+FRAME_BATCH = 8
 PARAMS: dict[str, dict[str, Any]] = {
     "position": {
         "enum": list(POSITIONS),
@@ -52,6 +54,13 @@ PARAMS: dict[str, dict[str, Any]] = {
         "maximum": 100000,
         "default": None,
         "description": "position=index 時要取的影格序號（0 起，呈現順序）；其他 position 必須留空",
+    },
+    "extra_indices": {
+        "type": "array",
+        "items": {"type": "integer", "minimum": 0, "maximum": 100000},
+        "maxItems": FRAME_BATCH - 1,
+        "default": [],
+        "description": "依序取出同片後續指定格，僅用於 index 模式，從 image_2 開始輸出",
     },
     "time_us": {
         "type": ["integer", "null"],
@@ -184,6 +193,25 @@ def _selection(
     return resolve_index(position, params.get("frame_index"), decoded), decoded, {}
 
 
+def _selected_indices(params: Mapping[str, Any], first: int, decoded: int) -> list[int]:
+    extra = params.get("extra_indices", [])
+    if not isinstance(extra, list) or len(extra) >= FRAME_BATCH:
+        raise ComponentError("INVALID_ARGUMENT", "一次最多取 8 格")
+    if extra and (params.get("position") != "index" or params.get("frame_clock")):
+        raise ComponentError("INVALID_ARGUMENT", "多格取樣需指定影格序號並關閉影格時鐘")
+    indices = [first]
+    for value in extra:
+        index = resolve_index("index", value, decoded)
+        if index <= indices[-1]:
+            raise ComponentError("INVALID_ARGUMENT", "取樣格需依序排列且不得重複")
+        indices.append(index)
+    return indices
+
+
+def _port(slot: int) -> str:
+    return "image" if slot == 0 else f"image_{slot + 1}"
+
+
 class FrameProvider(BaseProvider):
     """Extract a timestamped frame from a published media input."""
 
@@ -215,12 +243,13 @@ class FrameProvider(BaseProvider):
             ],
             outputs=[
                 Port(
-                    "image",
+                    _port(slot),
                     "media.image.v1",
-                    required=True,
+                    required=slot == 0,
                     transport="file",
                     description="PNG（RGB 8-bit、原解析度）；metadata 記錄來源檔、frame_index 與尺寸",
                 )
+                for slot in range(FRAME_BATCH)
             ],
             settings_schema=settings_schema(
                 invoke_properties=PARAMS, device_kinds=("cpu",)
@@ -254,7 +283,6 @@ class FrameProvider(BaseProvider):
                 "INVALID_ARGUMENT", f"position 必須是 {'、'.join(POSITIONS)}"
             )
         rec = ctx.recorder
-        limits = DEFAULT_LIMITS
         with rec.phase("input"):
             ref, path, asset_id = _source(ctx)
             try:
@@ -266,6 +294,7 @@ class FrameProvider(BaseProvider):
         with rec.phase("count"):
             try:
                 index, decoded, mark_clock = _selection(ctx, path, params)
+                indices = _selected_indices(params, index, decoded)
             except MediaError as exc:
                 raise media_failure(ctx, exc, what="解碼計數失敗") from exc
         rec.set_metric(
@@ -275,75 +304,47 @@ class FrameProvider(BaseProvider):
             scope="component_call",
             method="ffprobe_show_frames" if mark_clock else "ffprobe_count_frames",
         )
-        out = ctx.new_file("image", "image/png", {"role": "extracted_frame"})
-        tmp = Path(ctx.work_dir) / f"{out.file_id}.frame.png"
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        argv = [
-            find_ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error",
-            "-protocol_whitelist", "file", "-format_whitelist", limits.format_whitelist, *limits.decoder_flags,
-            "-i", input_url(path),
-            "-map", "0:V:0", "-vf", f"select=eq(n\\,{index})", "-fps_mode", "passthrough",
-            "-frames:v", "1", "-update", "1", "-c:v", "png", "-pix_fmt", OUTPUT_PIX_FMT,
-            "-f", "image2", "-n", input_url(tmp),
-        ]  # fmt: skip
-        marks = {
-            str(path): "<video>",
-            input_url(path): "<video>",
-            str(tmp): "<output>",
-            input_url(tmp): "<output>",
-        }
-        try:
-            with rec.phase("extract"):
-                result = run_tool(
-                    argv,
-                    timeout=max(
-                        1.0,
-                        min(ctx.remaining_seconds(), limits.process_timeout_seconds),
-                    ),
-                    cancel=ctx.cancel_token,
-                    max_stdout_bytes=1 << 20,
-                    max_stderr_bytes=limits.max_stderr_bytes,
-                    what="FFmpeg 取影格",
-                )
-            _check_extraction(result, marks, tmp, index, decoded)
-            image_width, image_height = _check_extracted_image(ctx, tmp)
-        except MediaError as exc:
-            tmp.unlink(missing_ok=True)
-            raise media_failure(ctx, exc, what="取影格失敗") from exc
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        Path(ctx.work_dir).mkdir(parents=True, exist_ok=True)
         source_pix_fmt = info.pixel_format
         _note_bit_depth(ctx, source_pix_fmt)
-        shutil.move(tmp, out.path)
-        out.adopt_written()
-        out.metadata.update(
-            {
-                **mark_clock,
-                "source_node_id": ref.get("node_id"),
-                "source_file_id": ref.get("file_id"),
-                "source_sha256": ref.get("sha256"),
-                "source_asset_id": asset_id,
-                "position": position,
-                "frame_index": index,
-                "source_frame_count": decoded,
-                "width": image_width,
-                "height": image_height,
-                "pixel_format": OUTPUT_PIX_FMT,
-                "source_pixel_format": source_pix_fmt,
-                "source_color": {
-                    "primaries": info.color_primaries,
-                    "transfer": info.color_transfer,
-                    "space": info.color_space,
-                    "range": info.color_range,
-                },
-                "source_rotation_degrees": info.rotation_degrees,
-            }
-        )
-        ctx.set_file_output("image", out)
+        with tempfile.TemporaryDirectory(dir=ctx.work_dir) as tmp:
+            try:
+                checked = _extract_selected(ctx, path, Path(tmp), indices, decoded)
+            except MediaError as exc:
+                raise media_failure(ctx, exc, what="取影格失敗") from exc
+            for slot, (number, image) in enumerate(zip(indices, checked, strict=True)):
+                file, image_width, image_height = image
+                port = _port(slot)
+                out = ctx.new_file(port, "image/png", {"role": "extracted_frame"})
+                shutil.move(file, out.path)
+                out.adopt_written()
+                out.metadata.update(
+                    {
+                        **mark_clock,
+                        "source_node_id": ref.get("node_id"),
+                        "source_file_id": ref.get("file_id"),
+                        "source_sha256": ref.get("sha256"),
+                        "source_asset_id": asset_id,
+                        "position": position,
+                        "frame_index": number,
+                        "source_frame_count": decoded,
+                        "width": image_width,
+                        "height": image_height,
+                        "pixel_format": OUTPUT_PIX_FMT,
+                        "source_pixel_format": source_pix_fmt,
+                        "source_color": {
+                            "primaries": info.color_primaries,
+                            "transfer": info.color_transfer,
+                            "space": info.color_space,
+                            "range": info.color_range,
+                        },
+                        "source_rotation_degrees": info.rotation_degrees,
+                    }
+                )
+                ctx.set_file_output(port, out)
         rec.set_metric(
             "output_frame_count",
-            1,
+            len(indices),
             unit="count",
             scope="component_call",
             method="ffprobe_image",
@@ -354,12 +355,50 @@ class FrameProvider(BaseProvider):
             position=position,
             frame_index=index,
             decoded_frames=decoded,
-            width=image_width,
-            height=image_height,
+            width=checked[0][1],
+            height=checked[0][2],
         )
 
 
-__all__ = ["POSITIONS", "FrameProvider", "resolve_index"]
+def _extract_selected(
+    ctx: RunContext, path: Path, folder: Path, indices: list[int], decoded: int
+) -> list[tuple[Path, int, int]]:
+    """Decode in presentation order. Verify the entire set before exposing any PNG."""
+    limits = DEFAULT_LIMITS
+    pattern = input_url(folder).replace("%", "%%") + "/%d.png"
+    selection = "+".join(f"eq(n\\,{i})" for i in indices)
+    argv = [
+        find_ffmpeg(), "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error",
+        "-protocol_whitelist", "file", "-format_whitelist", limits.format_whitelist, *limits.decoder_flags,
+        "-i", input_url(path),
+        "-map", "0:V:0", "-vf", f"select={selection}", "-fps_mode", "passthrough",
+        "-frames:v", str(len(indices)), "-start_number", "1", "-c:v", "png", "-pix_fmt", OUTPUT_PIX_FMT,
+        "-f", "image2", "-n", pattern,
+    ]  # fmt: skip
+    marks = {
+        str(path): "<video>",
+        input_url(path): "<video>",
+        str(folder): "<output>",
+        pattern: "<output>",
+    }
+    with ctx.recorder.phase("extract"):
+        result = run_tool(
+            argv,
+            timeout=max(
+                1.0, min(ctx.remaining_seconds(), limits.process_timeout_seconds)
+            ),
+            cancel=ctx.cancel_token,
+            max_stdout_bytes=1 << 20,
+            max_stderr_bytes=limits.max_stderr_bytes,
+            what="FFmpeg 取影格",
+        )
+    checked = []
+    for slot, index in enumerate(indices, start=1):
+        png = folder / f"{slot}.png"
+        _check_extraction(result, marks, png, index, decoded)
+        width, height = _check_extracted_image(ctx, png)
+        checked.append((png, width, height))
+    return checked
 
 
 def _check_extraction(

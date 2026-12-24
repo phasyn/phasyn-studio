@@ -50,6 +50,7 @@ from . import PROVIDER_ID, PROVIDER_VERSION
 from ._arguments import validate_keywords
 from ._observations import RuntimeObservation
 from .acceleration import quant_variant
+from .board_cache import BoardCache
 from .errors import ShimError, UnsupportedCombination, classify_exception
 from .lifecycle import ComponentRegistry, HostMemoryInsufficient
 from .measure import cost_message, runtime_measurements
@@ -164,10 +165,18 @@ class SGLangH3Provider:
         else:
             self.session = getattr(component_backend, "session", None)
         self.components = component_backend
+        board_cache = BoardCache()
+        self.board_cache = board_cache
+
+        def evicted() -> None:
+            board_cache.clear()
+            if on_evict is not None:
+                on_evict()
+
         self.registry = ComponentRegistry(
             component_backend,
             actor_instance_id=self.actor_instance_id,
-            on_evict=on_evict,
+            on_evict=evicted,
         )
         self._on_component = on_component
         self._last_leases: dict[str, ComponentLease] = {}
@@ -433,6 +442,7 @@ class SGLangH3Provider:
         if self._h3_compile_bank is not None:
             self._h3_compile_bank.close()
             self._h3_compile_bank = None
+        self.board_cache.clear()
         self.registry.evict_all()
         self.backend.synchronize()
         self.backend.empty_cache()

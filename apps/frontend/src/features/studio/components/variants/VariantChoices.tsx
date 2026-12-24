@@ -1,13 +1,13 @@
 // The three axes of the variants popover (VariationsControl.tsx), each a section: Seed — the shot's own fixed seed,
 // how many new random seeds (the 數量 ×2–×4 of before, now 0–4) and typed fixed seeds as removable chips; 參考檔案 —
-// one reference alias and the library files of its kind to try (its own file first; a clip window the new file
-// cannot hold goes back to the whole file, as 換成其他檔案 does); 路線 — the shot's route and the other ready routes
-// of the same task. They only edit the choices (model/variants.ts); nothing reaches the shot.
+// one reference alias and the library files of its kind to try (its own file first, a name search once the list is
+// long; a file that cannot hold the clip window waits under 「其他」 and goes back to the whole file, as 換成其他檔案
+// does); 路線 — the shot's route and the other ready routes of the same task. They only edit the choices (model/variants.ts); nothing reaches the shot.
 // Look and motion: rows are option cards with native checkboxes (Space toggles, Tab moves), revealed one after
 // another; the random count is the shared Segmented with its spring thumb; chips pop in.
-import { Check, Plus, X } from "lucide-react";
+import { Check, ChevronRight, Plus, Search, X } from "lucide-react";
 import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
-import type { StudioLibraryItem, StudioShot } from "@/api/generated/contracts";
+import type { StudioLibraryItem, StudioReference, StudioShot } from "@/api/generated/contracts";
 import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/controls";
 import { OPTION_CARD, OPTION_IDLE, OPTION_SELECTED } from "@/components/ui/look";
@@ -214,28 +214,76 @@ export function FileChoices({ shot, choices, onChange, library }: AxisProps & { 
           </option>
         ))}
       </Select>
-      {ref ? (
-        <div role="group" aria-label={t("@{alias} 要試的檔案", { alias: ref.alias })} className="grid gap-1 animate-reveal">
-          {fileChoices(ref, library).map((item, index) => {
-            const own = item.item_id === ref.item_id;
-            const facts = itemFacts(item);
-            // The clip window goes back to the whole file when this one cannot hold it (replacedReference)
-            const unclipped = !own && ref.kind !== "image" && !clipFits(ref, item.duration_seconds);
-            return (
-              <ChoiceRow key={item.item_id} index={index} checked={chosen.includes(item.item_id)} onChange={(checked) => { toggle(item.item_id, checked); }} title={item.name}>
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="min-w-0 truncate text-data text-fg">{item.name}</span>
-                  {own ? <span className={OWN_CHIP}>{t("目前")}</span> : null}
-                </span>
-                <span className={cn("truncate text-caption", unclipped ? "text-warning" : "text-fg-tertiary")}>
-                  {unclipped ? t("片段放不下：這個檔案用整段") : facts || t("圖片")}
-                </span>
-              </ChoiceRow>
-            );
-          })}
+      {ref ? <FileList key={ref.ref_id} reference={ref} library={library} chosen={chosen} onToggle={toggle} /> : null}
+    </section>
+  );
+}
+
+/** Above this many files the list gets a name search. */
+const SEARCH_FROM = 5;
+
+/**
+ * The files to try for one reference: a name search once the list is long, the files that can hold the clip window
+ * first and the rest (they fall back to the whole file) under a collapsed 「其他」 that opens by itself while searching
+ * or when one of them is chosen.
+ */
+function FileList({ reference, library, chosen, onToggle }: { reference: StudioReference; library: readonly StudioLibraryItem[]; chosen: readonly string[]; onToggle: (itemId: string, checked: boolean) => void }) {
+  const [search, setSearch] = useState("");
+  const all = fileChoices(reference, library);
+  const query = search.trim().toLowerCase();
+  const matches = query === "" ? all : all.filter((item) => item.item_id === reference.item_id || item.name.toLowerCase().includes(query));
+  // The clip window goes back to the whole file when this one cannot hold it (replacedReference)
+  const unclipped = (item: StudioLibraryItem) => item.item_id !== reference.item_id && reference.kind !== "image" && !clipFits(reference, item.duration_seconds);
+  const fitting = matches.filter((item) => !unclipped(item));
+  const others = matches.filter(unclipped);
+  const row = (item: StudioLibraryItem, index: number) => {
+    const own = item.item_id === reference.item_id;
+    const facts = itemFacts(item);
+    const whole = unclipped(item);
+    return (
+      <ChoiceRow key={item.item_id} index={index} checked={chosen.includes(item.item_id)} onChange={(checked) => { onToggle(item.item_id, checked); }} title={item.name}>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate text-data text-fg">{item.name}</span>
+          {own ? <span className={OWN_CHIP}>{t("目前")}</span> : null}
+        </span>
+        <span className={cn("truncate text-caption", whole ? "text-warning" : "text-fg-tertiary")}>{whole ? t("片段放不下：這個檔案用整段") : facts || t("圖片")}</span>
+      </ChoiceRow>
+    );
+  };
+  const othersOpen = query !== "" || others.some((item) => chosen.includes(item.item_id));
+  return (
+    <div className="grid gap-1.5 animate-reveal">
+      {all.length > SEARCH_FROM ? (
+        <div className="relative">
+          <Search aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-fg-tertiary" />
+          <Input
+            compact
+            type="search"
+            value={search}
+            onChange={(event) => { setSearch(event.target.value); }}
+            placeholder={t("搜尋檔名")}
+            aria-label={t("搜尋 @{alias} 要試的檔案", { alias: reference.alias })}
+            autoComplete="off"
+            className="pl-8"
+          />
         </div>
       ) : null}
-    </section>
+      <div role="group" aria-label={t("@{alias} 要試的檔案", { alias: reference.alias })} className="grid gap-1">
+        {fitting.map(row)}
+        {matches.length <= 1 && query !== "" ? <p className="px-1 text-caption text-fg-tertiary">{t("沒有符合「{query}」的檔案", { query: search.trim() })}</p> : null}
+      </div>
+      {others.length > 0 ? (
+        <details key={othersOpen ? "open" : "closed"} open={othersOpen} className="group grid gap-1">
+          <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-sm px-1 text-caption text-fg-secondary hover:text-fg [&::-webkit-details-marker]:hidden">
+            <ChevronRight aria-hidden className="size-3.5 transition-transform duration-(--duration-fast) group-open:rotate-90" />
+            {t("其他")}
+            <span className="machine text-fg-tertiary">{others.length}</span>
+            <span className="truncate text-fg-tertiary">{t("放不下片段的時間窗，會用整段")}</span>
+          </summary>
+          <div className="mt-1 grid gap-1">{others.map(row)}</div>
+        </details>
+      ) : null}
+    </div>
   );
 }
 

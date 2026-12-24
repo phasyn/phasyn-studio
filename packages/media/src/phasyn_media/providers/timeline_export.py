@@ -42,6 +42,7 @@ from phasyn_components.provider import RunContext
 
 from phasyn_media._options import validate_keywords
 
+from .._packets import WINDOW_ENTRIES, window_packets
 from ..composition import (
     CompositionPlan,
     Segment,
@@ -70,7 +71,6 @@ from ..seek import (
     audio_cut,
     frame_tick,
     near,
-    parse_packets,
     seek_text,
     tick_seconds,
     video_seek as _video_seek,
@@ -85,7 +85,7 @@ from ..text import (
     TitleJob,
     render_texts,
 )
-from ..timeline import scan_timeline
+from ..timeline import audio_samples, scan_timeline
 from ..tools import (
     ManagedProcess,
     ToolResult,
@@ -173,7 +173,25 @@ class _Packets:
     video: list[tuple[int, int]] = field(
         default_factory=list
     )  # (pts, duration), sorted
-    audio_end: int | None = None  # largest pts + duration seen on the audio stream
+    audio_end: int | Fraction | None = None  # presentation end in audio stream ticks
+
+    def include_window(self, text: str, timing: SourceTiming, limit: int) -> None:
+        """Merge the two streams we can address without retaining every audio packet."""
+        audio, video = timing.audio, timing.video
+        samples_per_tick = (
+            audio.time_base * timing.audio_rate if audio and timing.audio_rate else None
+        )
+        frames = set(self.video)
+        for packet in window_packets(text, limit=limit):
+            if packet.pts is None:
+                continue
+            if video and packet.stream_index == video.index:
+                frames.add((packet.pts, packet.duration))
+            elif audio and packet.stream_index == audio.index:
+                end = packet.end_ticks(samples_per_tick)
+                if self.audio_end is None or end > self.audio_end:
+                    self.audio_end = end
+        self.video = sorted(frames)
 
 
 @dataclass(frozen=True)
@@ -381,7 +399,7 @@ def _read_packets(
         argv = [
             find_ffprobe(), "-hide_banner", "-v", "error", "-protocol_whitelist", "file",
             "-format_whitelist", limits.format_whitelist, *limits.decoder_flags, *selected,
-            "-read_intervals", batch, "-show_entries", "packet=stream_index,pts,duration",
+            "-read_intervals", batch, "-show_entries", WINDOW_ENTRIES,
             "-of", "compact=p=0:nk=0", url,
         ]  # fmt: skip
         result = run_tool(
@@ -397,21 +415,11 @@ def _read_packets(
             raise _failure(
                 "來源片段範圍讀取失敗", result.stderr, marks, "source_window_unreadable"
             )
-        packets = parse_packets(
+        into.include_window(
             result.stdout.decode("ascii", errors="replace"),
-            limit=limits.max_scan_packets,
+            timing,
+            limits.max_scan_packets,
         )
-        if timing.video is not None:
-            into.video = sorted({*into.video, *packets.get(timing.video.index, [])})
-        if timing.audio is not None:
-            ends = [
-                pts + max(duration, 0)
-                for pts, duration in packets.get(timing.audio.index, [])
-            ]
-            into.audio_end = max(
-                [*ends, *([into.audio_end] if into.audio_end is not None else [])],
-                default=None,
-            )
 
 
 def _frame_before(
@@ -1352,12 +1360,7 @@ def _verify(ctx: RunContext, plan: CompositionPlan, output: Path) -> tuple[int, 
 
 def _verify_mix(ctx: RunContext, plan: CompositionPlan, output: Path) -> int:
     scanned = scan_timeline(output, limits=_limits(ctx), cancel=ctx.cancel_token)
-    audio = scanned.of_type("audio")
-    measured = (
-        round((audio[0].end_seconds - audio[0].start_seconds) * AUDIO_RATE)
-        if audio and audio[0].packets > 0
-        else None
-    )
+    measured = audio_samples(scanned, AUDIO_RATE)
     if measured is None or abs(measured - plan.output_samples) > 1:
         raise _audio_mismatch()
     header = run_ffprobe_json(

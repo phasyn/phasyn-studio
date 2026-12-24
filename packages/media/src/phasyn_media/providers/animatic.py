@@ -5,15 +5,17 @@ from __future__ import annotations
 import shutil
 from collections.abc import Mapping
 from fractions import Fraction
+from importlib import import_module
+from importlib.util import find_spec
 from math import lcm
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from phasyn_components import contracts
 from phasyn_components.errors import ComponentError
 from phasyn_components.ids import new_id
 from phasyn_components.native_manifest import package_data, read_manifest
-from phasyn_components.provider import BaseProvider, Description, Port
+from phasyn_components.provider import BaseProvider, Description, LoadResult, Port
 
 from ..errors import MediaError
 from ..files import LocalFile, check_local_file, file_sha256, unchanged_since
@@ -26,7 +28,9 @@ from .animatic_frames import SAMPLE_RATE, Animation, unpack
 
 
 if TYPE_CHECKING:
-    from phasyn_components.provider import RunContext
+    from phasyn_components.provider import LoadContext, RunContext, UnloadContext
+
+    from .animatic_finish import DrawingCache
 
 
 def _audio(ctx: RunContext, clip: Animation) -> LocalFile | None:
@@ -217,11 +221,17 @@ class PrevisAnimaticProvider(BaseProvider):
     """Export one immutable playable animatic without editing a project's active timeline."""
 
     provider_id = "media.previs_animatic"
+    _segmenter: Any = None
+    _drawings: DrawingCache | None = None
 
     @classmethod
     def describe(cls, settings: Mapping[str, Any] | None) -> Description:
         """Expose the frame stream format and render result without loading media."""
-        del settings
+        load = (settings or {}).get("load") or {}
+        invoke = (settings or {}).get("invoke") or {}
+        ready = bool(load.get("model_path")) and all(
+            find_spec(name) is not None for name in ("onnxruntime", "PIL")
+        )
         raw = package_data("phasyn_media", f"{cls.provider_id}.json")
         if raw is None:
             raise ComponentError(
@@ -251,9 +261,39 @@ class PrevisAnimaticProvider(BaseProvider):
                     "frames": "frames",
                     "audio": "audio",
                     "asset": "asset",
+                    "endpoints": ["first_frame", "last_frame"],
+                    "video": "video",
+                    "cel_finish": ready,
+                    "cel_finish_default": invoke.get("cel_finish") is True,
+                    "cel_smooth": True,
+                    "cel_smooth_default": invoke.get("cel_smooth") is True,
                 }
             },
         )
+
+    @override
+    def load(self, ctx: LoadContext) -> LoadResult:
+        """Open the optional local segmenter only on a configured instance."""
+        self._drawings = None
+        self._segmenter = None
+        if not ctx.load.get("model_path"):
+            return super().load(ctx)
+        result: LoadResult
+        try:
+            isnet = import_module("phasyn_media.isnet")
+            self._segmenter, result = isnet.load_model(ctx)
+        except ImportError as exc:
+            raise ComponentError(
+                "RUNTIME_UNAVAILABLE", "原畫柔化需要 Pillow 和 ONNX Runtime。"
+            ) from exc
+        return result
+
+    @override
+    def unload(self, ctx: UnloadContext) -> None:
+        """Release the optional session."""
+        self._drawings = None
+        self._segmenter = None
+        super().unload(ctx)
 
     def invoke(self, ctx: RunContext) -> None:
         """Render, verify exact frame/sample times, then atomically publish the output."""
@@ -263,10 +303,38 @@ class PrevisAnimaticProvider(BaseProvider):
                 with ctx.recorder.phase("prepare"):
                     clip = unpack(ctx, folder)
                     audio = _audio(ctx, clip)
+                finish = None
+                if ctx.parameters.get("cel_finish") is True:
+                    if self._segmenter is None:
+                        raise ComponentError(
+                            "COMPONENT_NOT_READY", "原畫柔化需要載入 ISNet 模型。"
+                        )
+                    with ctx.recorder.phase("cel_finish"):
+                        module = import_module("phasyn_media.providers.animatic_finish")
+                        if self._drawings is None:
+                            self._drawings = module.DrawingCache()
+                        finish = module.finish_board(
+                            ctx, clip, folder, self._segmenter, self._drawings
+                        )
                 with ctx.recorder.phase("encode"):
                     path = _encode(ctx, clip, audio, folder)
                     _verify(ctx, clip, path, audio)
                 header = clip.header
+                if ctx.parameters.get("export_endpoints") is True:
+                    for port, index in (
+                        ("first_frame", 0),
+                        ("last_frame", clip.count - 1),
+                    ):
+                        publish(
+                            ctx,
+                            port,
+                            "image/png",
+                            folder / f"{index:06d}.png",
+                            {
+                                "frame_index": header["start"] + index,
+                                "header_sha256": clip.scene_hash,
+                            },
+                        )
                 settings = {
                     key: header[key]
                     for key in (
@@ -290,6 +358,8 @@ class PrevisAnimaticProvider(BaseProvider):
                     audio_samples=clip.samples if audio else 0,
                     audio_tail="pad_silence" if audio else None,
                 )
+                if finish is not None:
+                    settings["cel_finish"] = finish
                 out = publish(
                     ctx, "video", "video/mp4", path, {"frame_count": clip.count}
                 )

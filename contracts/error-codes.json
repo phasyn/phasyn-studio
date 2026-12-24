@@ -99,6 +99,11 @@
       "kind": "conflict",
       "description": "An idle member holds the exclusive group; retry with replace_exclusive."
     },
+    "FACE_KEEP_UNSUITABLE": {
+      "status": 422,
+      "kind": "client",
+      "description": "Face-keep restore refused the take: it needs a single-character shot with a large enough face; details.reason is multiple_characters, face_missing or face_too_small."
+    },
     "FILE_HASH_MISMATCH": {
       "status": 422,
       "kind": "client",

@@ -8,6 +8,7 @@ import { useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import { componentAvailability, useStableCatalog } from "@/api/catalog";
 import { uploadFile } from "@/api/files";
+import { usePipelines } from "@/api/pipelines";
 import type { FileRef, StudioTake } from "@/api/generated/contracts";
 import { mediaUrl } from "@/api/http";
 import { useCreateRun, useRun } from "@/api/runs";
@@ -17,7 +18,7 @@ import { ActionButton } from "@/components/common/ActionButton";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Callout } from "@/components/ui/callout";
-import { Input, Select, Textarea } from "@/components/ui/controls";
+import { Input, Select, Switch, Textarea } from "@/components/ui/controls";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { buttonVariants } from "@/components/ui/variants";
 import { makeLookup, TypedValueInput, validatePipeline } from "@/features/pipelines";
@@ -185,8 +186,22 @@ export function ResultFiles({ run, source, pair }: { run: WireRun; source: FixSo
   );
 }
 
+/** The tool's 保留原臉 pipeline the Controller has (the first one found); null when it has none or the tool offers none. */
+function faceKeepPipeline(tool: PipelineTool, items: readonly WirePipeline[]): WirePipeline | null {
+  for (const id of tool.faceKeepPipelines ?? []) {
+    const found = items.find((item) => item.pipeline_id === id);
+    if (found) return found;
+  }
+  return null;
+}
+
 function FixForm({ target, onClose }: { target: FixRunTarget; onClose: () => void }) {
-  const { tool, pipeline, source } = target;
+  const { tool, source } = target;
+  const pipelines = usePipelines();
+  const faceKeepVariant = faceKeepPipeline(tool, pipelines.data?.items ?? []);
+  // 保留原臉 is off by default: the saved pipeline runs unless the owner turns it on (and the Controller has it)
+  const [faceKeep, setFaceKeep] = useState(false);
+  const pipeline = faceKeep && faceKeepVariant ? faceKeepVariant : target.pipeline;
   const { project, runBlockedReason, notify } = useStudio();
   const catalog = useStableCatalog();
   const create = useCreateRun();
@@ -194,6 +209,7 @@ function FixForm({ target, onClose }: { target: FixRunTarget; onClose: () => voi
   const formId = useId();
   const inFlightRef = useRef(false);
   const label = sourceFixLabel(source, tool.name());
+  const faceKeepLabel = sourceFixLabel(source, `${tool.name()} · ${t("保留原臉")}`);
   const pairs = source.kind === "take"
     ? source.shot.takes.filter((item) => item.take_id !== source.take.take_id && item.state === "succeeded" && item.asset?.complete === true)
     : [];
@@ -246,7 +262,7 @@ function FixForm({ target, onClose }: { target: FixRunTarget; onClose: () => voi
     const body: RunRequestBody = {
       pipeline: toolPipeline(tool, pipeline, source),
       inputs: Object.fromEntries(Object.entries(merged).flatMap(([key, value]) => (value ? [[key, value]] : []))),
-      label: runName.trim() || label,
+      label: (faceKeep && faceKeepVariant && runName === label ? faceKeepLabel : runName.trim()) || label,
       origin: {
         ...(source.kind === "take" ? { source_run_id: source.take.run_id } : source.item.source?.kind === "run_output" ? { source_run_id: source.item.source.run_id } : {}),
         note: sourceNote(project.project_id, source, tool.id),
@@ -283,6 +299,15 @@ function FixForm({ target, onClose }: { target: FixRunTarget; onClose: () => voi
           <span className="min-w-0 truncate text-fg-secondary">{sourceName(source)}</span>
           {sourceFacts(source) !== null ? <span className="machine text-fg-tertiary">{sourceFacts(source)}</span> : null}
         </div>
+
+        {tool.faceKeepPipelines !== undefined ? (
+          <div title={faceKeepVariant ? undefined : t("控制器沒有「保留原臉」流程，請先在流程頁加入。")}>
+            <Switch id={`${formId}-face-keep`} label={t("保留原臉（單人鏡頭）")}
+              description={t("修復後把原片的臉（眼睛、嘴型）貼回去，臉不會被重畫。只適用於單一角色、臉夠大的鏡頭；多人或打鬥鏡頭會被拒絕。")}
+              checked={faceKeep && faceKeepVariant !== null} disabled={busy || faceKeepVariant === null}
+              onChange={(event) => { setFaceKeep(event.target.checked); }} />
+          </div>
+        ) : null}
 
         {pairPort ? (
           <label className="grid gap-1.5">

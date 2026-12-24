@@ -24,6 +24,7 @@ from node_testkit import (
 )
 from phasyn_server import DataDirBusy
 
+from phasyn_node import service as node_service
 from phasyn_node.main import EXIT_LOCKED, run
 from phasyn_node.service import NodeService
 
@@ -350,3 +351,35 @@ async def test_shutdown_rejects_new_work_and_cancels_active_call(
         )
     assert node.service.instances["echo"].process is None
     assert node.service.instances["echo"].state == "stopped"
+
+
+async def test_autostart_waits_for_a_busy_group_and_keeps_it_for_its_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resident autostart member refused with DEVICE_BUSY loads once its group frees; at start-up the group
+    belongs to its autostart members, so another component's load waits."""
+    monkeypatch.setattr(node_service, "AUTOSTART_POLL_S", 0.05)
+    config = make_config(
+        tmp_path,
+        components=[
+            echo_definition("prod", group="cpu-boot"),
+            echo_definition("research", group="cpu-boot"),
+        ],
+    )
+    async with running_node(config) as node:
+        svc = node.service
+        prod = svc.instances["prod"]
+        # another call holds the group: the autostart member waits for it instead of giving up
+        assert svc.locks.try_acquire("cpu-boot", "someone:call") is None
+        svc.boot_reserved["cpu-boot"] = {"prod"}
+        boot = asyncio.create_task(svc._autostart_group("cpu-boot", [prod]))
+        refused = await node.control("research", "start")
+        assert refused.status_code == 409
+        assert refused.json()["code"] == "DEVICE_BUSY"
+        assert refused.json()["details"]["holder"] == "autostart"
+        await asyncio.sleep(0.3)
+        assert (await node.component("prod"))["state"] != "ready"
+        svc.locks.release("cpu-boot", "someone:call")
+        await asyncio.wait_for(boot, 15)
+        await node.wait_state("prod", "ready")
+        assert "prod" not in svc.boot_reserved.get("cpu-boot", set())

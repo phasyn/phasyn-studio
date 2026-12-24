@@ -299,6 +299,7 @@ class Controller:
         )
 
         self._runner = RunManager(self)
+        await asyncio.to_thread(self._runner.output_cache.open)
         for run in swept:
             if run.get("recovery_version") == 1 and run["state"] == "running":
                 self._runner.restore(run)

@@ -11,6 +11,7 @@ runs never send calls to one component at the same time.
 - ``execution``: ``RunExecution``, the DAG scheduler, stopping and finishing
 - ``recording``: the controller's own recording of the run
 - ``on_demand``: loading an on_demand component when a step needs it, and unloading it when idle
+- ``output_cache``: reusing the outputs of an earlier identical call of a provider that declares them reusable
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from ..run_previews import overlay_previews
 from .execution import Holders, RunExecution
 from .node_calls import READ_GRACE_SECONDS
 from .on_demand import OnDemand
+from .output_cache import OutputCache
 from .plan import DEFAULT_TIMEOUT_SECONDS, StepPlan, plan_run, restore_plans
 
 
@@ -76,6 +78,7 @@ class RunManager:
         self.on_demand = OnDemand(
             self
         )  # load on use and idle unload (load_policy = on_demand)
+        self.output_cache = OutputCache(ctl)
 
     def _check_slot(self) -> None:
         # A proxy run (a small CPU rendition) holds no slot, so it neither waits for nor blocks one. A run that only

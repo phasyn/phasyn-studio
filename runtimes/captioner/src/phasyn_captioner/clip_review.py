@@ -28,6 +28,13 @@ REVIEWS_TYPE = "lora.reviews.v1"
 MAX_CLIPS = 4000
 PARAMS: dict[str, dict[str, Any]] = {
     "max_new_tokens": {"type": "integer", "minimum": 64, "maximum": 1024, "default": 260},
+    "batch_size": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 32,
+        "default": 8,
+        "description": "一次生成幾段：越大 GPU 越滿；1＝逐段",
+    },
     "roles": {
         "type": "array",
         "items": {"enum": ["train", "heldout", "eval_only"]},
@@ -118,6 +125,36 @@ class ClipReviewProvider(QwenVLDescribeProvider):
         text = self.processor.batch_decode(out[:, start:], skip_special_tokens=True)[0]
         return text, int(out.shape[1] - start)
 
+    def _review_batch(self, ctx: RunContext, images: list[Any], prompt: str, max_tokens: int) -> list[tuple[str, int]]:
+        """Several sheets in one left-padded generate call (greedy, so each answer depends only on its own sheet)."""
+        import torch
+
+        messages = [
+            [{"role": "user", "content": [{"type": "image", "image": im}, {"type": "text", "text": prompt}]}]
+            for im in images
+        ]
+        tokenizer = self.processor.tokenizer
+        tokenizer.padding_side = "left"
+        inputs = self.processor.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt", padding=True
+        ).to(self.model.device)
+        with torch.inference_mode():
+            out = self.model.generate(
+                **inputs,
+                max_new_tokens=max_tokens,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                stopping_criteria=cancel_criteria(ctx.cancelled),
+            )
+        new = out[:, int(inputs["input_ids"].shape[1]) :]
+        texts = self.processor.batch_decode(new, skip_special_tokens=True)
+        return [(text, int((row != tokenizer.pad_token_id).sum())) for text, row in zip(texts, new, strict=True)]
+
+    def _review(self, ctx: RunContext, images: list[Any], prompt: str, max_tokens: int) -> list[tuple[str, int]]:
+        if len(images) == 1:
+            return [self._review_one(ctx, images[0], prompt, max_tokens)]
+        return self._review_batch(ctx, images, prompt, max_tokens)
+
     def invoke(self, ctx: RunContext) -> None:
         """Review every kept clip of the requested roles and publish the reviews document."""
         from PIL import Image
@@ -135,29 +172,33 @@ class ClipReviewProvider(QwenVLDescribeProvider):
         reviews: dict[str, Any] = {}
         tokens = 0
         started = time.perf_counter()
-        for i, clip in enumerate(clips):
+        size = int(params["batch_size"])
+        for first in range(0, len(clips), size):
             ctx.check_cancelled()
-            data = ctx.resolve_file(clip["sheet"]).read_bytes()
-            image = Image.open(io.BytesIO(data)).convert("RGB")
+            batch = clips[first : first + size]
+            datas = [ctx.resolve_file(clip["sheet"]).read_bytes() for clip in batch]
+            images = [Image.open(io.BytesIO(data)).convert("RGB") for data in datas]
             with ctx.recorder.span("generate", part="language_model"):
-                text, used = self._review_one(ctx, image, prompt, int(params["max_new_tokens"]))
-            tokens += used
-            try:
-                parsed: dict[str, Any] | None = extract_json(text)
-            except (ValueError, json.JSONDecodeError):
-                parsed = None
-            reviews[str(clip["clip_id"])] = {"parsed": parsed, "raw": text[:2000]}
-            if ctx.preview_enabled:
-                caption = (parsed or {}).get("caption") or "（無法解析）"
-                ctx.publish_preview(
-                    step=i + 1,
-                    total=len(clips),
-                    data=data,
-                    media_type="image/jpeg",
-                    width=image.width,
-                    height=image.height,
-                    note=f"{i + 1}/{len(clips)} {str(caption)[:300]}",
-                )
+                answers = self._review(ctx, images, prompt, int(params["max_new_tokens"]))
+            for j, (clip, (text, used)) in enumerate(zip(batch, answers, strict=True)):
+                tokens += used
+                try:
+                    parsed: dict[str, Any] | None = extract_json(text)
+                except (ValueError, json.JSONDecodeError):
+                    parsed = None
+                reviews[str(clip["clip_id"])] = {"parsed": parsed, "raw": text[:2000]}
+                i = first + j
+                if ctx.preview_enabled and j == len(batch) - 1:
+                    caption = (parsed or {}).get("caption") or "（無法解析）"
+                    ctx.publish_preview(
+                        step=i + 1,
+                        total=len(clips),
+                        data=datas[j],
+                        media_type="image/jpeg",
+                        width=images[j].width,
+                        height=images[j].height,
+                        note=f"{i + 1}/{len(clips)} {str(caption)[:300]}",
+                    )
         ctx.recorder.set_metric("output_tokens", tokens, unit="count", scope="component_call", method="runtime_hook")
         result = {
             "schema": REVIEWS_TYPE,

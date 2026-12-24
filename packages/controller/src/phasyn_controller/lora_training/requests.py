@@ -46,6 +46,16 @@ def _dit_groups(descriptors: Mapping[Key, Doc]) -> set[tuple[str, str]]:
     }
 
 
+def callable_component(desc: Mapping[str, Any] | None) -> bool:
+    """Whether a run can use the component now: loaded, or loaded by the run itself (on demand)."""
+    if desc is None:
+        return False
+    state = str(desc.get("state"))
+    if state in ("ready", "busy", "loading"):
+        return True
+    return desc.get("load_policy") == "on_demand" and state == "stopped"
+
+
 def find_component(
     descriptors: Mapping[Key, Doc],
     provider_id: str,
@@ -55,7 +65,8 @@ def find_component(
 ) -> Key | None:
     """The best component of a provider (``node`` only, else ``prefer_node`` first).
 
-    Healthy components come first, and ones off a GPU that holds a loaded DiT when there is a choice.
+    Components a run can use come first (a stopped resident one is never started by a run), then ones off a GPU
+    that holds a loaded DiT when there is a choice.
     """
     crowded = _dit_groups(descriptors)
     found = [
@@ -68,11 +79,12 @@ def find_component(
     if not found:
         return None
 
-    def rank(kd: tuple[Key, Doc]) -> tuple[bool, bool, int, str]:
+    def rank(kd: tuple[Key, Doc]) -> tuple[bool, bool, bool, int, str]:
         key, d = kd
         group = (key[0], str((d.get("device") or {}).get("resource_group") or ""))
         return (
             key[0] != prefer_node,
+            not callable_component(d),
             group in crowded,
             _STATE_RANK.get(str(d.get("state")), 9),
             key[1],
@@ -148,13 +160,143 @@ def clips_request(job: Doc, key: Key) -> Doc:
     )
 
 
+def prepare_request(job: Doc, keys: Mapping[str, Key]) -> Doc:
+    """Cut and review source by source in one run: a source's review (GPU) runs while the next one is cut (CPU).
+
+    The cutting steps share their component and run one after another; each review step only waits for its own
+    source. Every source keeps the seed it has in a single cutting call (seed + its position), so the clips are
+    the same as when all sources are cut at once.
+    """
+    seed = int(job["options"]["seed"]) % (2**31)
+    steps = []
+    for i, s in enumerate(job["sources"]):
+        sid = str(s["source_id"])
+        video = {
+            "file": s["file"],
+            "source_id": sid,
+            "label": s["label"],
+            "role": s["role"],
+        }
+        steps.append(
+            _step(
+                f"clips_{sid}",
+                keys["clips"],
+                {"videos": _literal(c.SOURCES_TYPE, [video])},
+                {"seed": (seed + i) % (2**31), **_reference_parameters(job)},
+                timeout=CLIPS_TIMEOUT_S,
+            )
+        )
+        if "cutout" in keys:
+            steps.append(
+                _step(
+                    f"cutout_{sid}",
+                    keys["cutout"],
+                    {"dataset": {"from_step": f"clips_{sid}", "output": "dataset"}},
+                    {},
+                    timeout=CLIPS_TIMEOUT_S,
+                )
+            )
+        steps.append(
+            _step(
+                f"review_{sid}",
+                keys["review"],
+                {
+                    "dataset": {"from_step": f"clips_{sid}", "output": "dataset"},
+                    "direction": _literal(c.DIRECTION_TYPE, job["direction"]),
+                },
+                _review_parameters(job),
+                timeout=REVIEW_TIMEOUT_S,
+            )
+        )
+    return _request(
+        "lora-training-prepare",
+        f"LoRA 訓練「{job['name']}」：切割片段與自動反推",  # i18n-ignore: run label
+        steps,
+    )
+
+
+def pairs_request(job: Doc, key: Key) -> Doc:
+    """Cut every preference pair (both renders at the same windows) in one call."""
+    pairs = [
+        {
+            "pair_id": p["pair_id"],
+            "preferred": p["preferred"],
+            "rejected": p["rejected"],
+            "references": p["references"],
+        }
+        for p in job["pairs"]
+    ]
+    step = _step(
+        "clips",
+        key,
+        {"pairs": _literal(c.PAIRS_TYPE, pairs)},
+        {"pair_windows": int(job["options"]["pair_windows"])},
+        timeout=CLIPS_TIMEOUT_S,
+    )
+    return _request(
+        "lora-training-pairs",
+        f"LoRA 訓練「{job['name']}」：切割偏好配對",  # i18n-ignore: run label
+        [step],
+    )
+
+
+REFERENCE_OPTIONS = ("reference_min_gap", "reference_max_scene_overlap")
+
+
+def _reference_parameters(job: Doc) -> Doc:
+    """The job's reference-still rule for the cutting call; only options the job sets (else the cutter's defaults)."""
+    o = job["options"]
+    out = {k: o[k] for k in REFERENCE_OPTIONS if o.get(k) is not None}
+    if cutout_enabled(job):
+        out["reference_candidates"] = int(o["reference_cutout_candidates"])
+    return out
+
+
+def cutout_enabled(job: Doc) -> bool:
+    """Whether the job replaces its reference stills with whole-character cutouts (``media.lora_cutout``)."""
+    return bool(job["options"].get("reference_cutout_candidates"))
+
+
+def merge_datasets(docs: Sequence[Doc]) -> Doc:
+    """One dataset document from per-source ones (sources and clips in job order, silence of the first)."""
+    first = docs[0]
+    clips = [cl for d in docs for cl in d["clips"]]
+    return {
+        **first,
+        "sources": [src for d in docs for src in d["sources"]],
+        "clips": clips,
+        "counts": {
+            "clips": len(clips),
+            "kept": sum(1 for cl in clips if not cl.get("rejected")),
+        },
+    }
+
+
+def merge_reviews(docs: Sequence[Doc]) -> Doc:
+    """One reviews document from per-source ones."""
+    reviews = {k: v for d in docs for k, v in d["reviews"].items()}
+    return {
+        **docs[0],
+        "seconds": round(sum(float(d.get("seconds") or 0) for d in docs), 1),
+        "reviews": reviews,
+        "unparsed": sorted(k for d in docs for k in d.get("unparsed") or []),
+    }
+
+
+def _review_parameters(job: Doc) -> Doc:
+    """The review's batch size, kept in the job's options (caption wording depends on it)."""
+    return {"batch_size": int(job["options"].get("review_batch_size") or 1)}
+
+
 def review_request(job: Doc, key: Key) -> Doc:
     """Review and caption every clip."""
     inputs = {
         "dataset": _literal(c.DATASET_TYPE, file=job["artifacts"]["dataset"]),
         "direction": _literal(c.DIRECTION_TYPE, job["direction"]),
     }
-    step = _step("review", key, inputs, {}, timeout=REVIEW_TIMEOUT_S)
+    step = _step(
+        "review", key, inputs, _review_parameters(job), timeout=REVIEW_TIMEOUT_S
+    )
     return _request(
         "lora-training-review", f"LoRA 訓練「{job['name']}」：自動反推", [step]
     )
@@ -197,6 +339,18 @@ def encode_request(
             "job": {"from_step": f"c{i}", "output": "job"},
         }
         steps.append(_step(f"v{i}", keys["video_encode"], refs, {}))
+        target = keys.get("target_encode")
+        if (
+            target is not None
+        ):  # the clip's training target, encoded here instead of inside the training call
+            steps.append(
+                _step(
+                    f"t{i}",
+                    target,
+                    {"video": _literal("media.video.v1", file=clip["video"])},
+                    {"width": c.CLIP_WIDTH, "height": c.CLIP_HEIGHT},
+                )
+            )
     return _request(
         "lora-training-encode",
         f"LoRA 訓練「{job['name']}」：編碼第 {batch + 1} 批",
@@ -345,6 +499,7 @@ def render_request(  # noqa: PLR0913 - one comparison cell
     dit: Key,
     route: Doc,
     label: str,
+    dit_parameters: Doc | None = None,
 ) -> Doc:
     """Every evaluation item rendered once with the template, its DiT step on ``dit`` (same prompt and seed)."""
     pipe = template["pipeline"]
@@ -394,6 +549,7 @@ def render_request(  # noqa: PLR0913 - one comparison cell
                 step["parameters"] = {
                     **step.get("parameters", {}),
                     **dict(route.get("dit_parameters") or {}),
+                    **dict(dit_parameters or {}),
                     "seed": int(opts["seed"]),
                 }
             steps.append(step)
@@ -452,11 +608,17 @@ __all__ = [
     "all_components",
     "annotate",
     "asset_output",
+    "callable_component",
     "clips_request",
+    "cutout_enabled",
     "dit_step_of",
     "encode_request",
     "eval_definition",
     "find_component",
+    "merge_datasets",
+    "merge_reviews",
+    "pairs_request",
+    "prepare_request",
     "register_request",
     "render_request",
     "review_request",

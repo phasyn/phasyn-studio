@@ -58,7 +58,7 @@ from ..bundles import (
 )
 from ..errors import InvalidStageInput
 from ..policy import component_policy_for
-from . import vae_frame_streaming
+from . import motion_guide, vae_frame_streaming
 from .common import StageRun, contributes_audio, task_of
 from .normalization import ensure_vae_arch, normalization_digest
 from .tensor_io import load_tensors, tensor_bytes, verified_payload
@@ -249,6 +249,7 @@ def run(run: StageRun) -> StageResult:
     # only the frozen media: the payload also carries the Qwen presentation (encode_conditioning's)
     names = _reference_names(scope, materials, visual, audio_sources)
     tensors = load_tensors(verified_payload(prepared, run.ctx.attachments), names)
+    board = motion_guide.append_board(run, visual, tensors, scope)
     blocks: list[dict[str, Any]] = []
     out: list[tuple[TensorDecl, Any]] = []
     total = len(visual) + len(audio_sources)
@@ -265,6 +266,10 @@ def run(run: StageRun) -> StageResult:
             visual, run, streaming, tensors, to_wire, blocks, out, total, timings
         )
     )
+    if board is not None:
+        blocks.pop()
+        _, wire = out.pop()
+        motion_guide.publish(run, wire, board, prepared["payload"]["sha256"])
 
     _encode_audio_materials(
         done,
@@ -352,7 +357,7 @@ class _EncodeVisualReferenceInputs(NamedTuple):
 
 def _encode_visual_reference(
     inputs: _EncodeVisualReferenceInputs,
-) -> tuple[Any, tuple[str, int, str, dict[str, int]]]:
+) -> tuple[Any, tuple[str, int, str, dict[str, int]] | None]:
     from PIL import Image
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.keyframe_encoding import (  # type: ignore[import-untyped]
         minimax_h3_encode_keyframe_cond_rows,
@@ -385,6 +390,19 @@ def _encode_visual_reference(
         )
     else:
         frames = tensors[m["tensor"]].numpy()
+        key = (
+            motion_guide.cache_key(run, frames, streaming)
+            if m["tensor"] == motion_guide.BOARD_FRAMES and run.find_input("storyboard")
+            else None
+        )
+        cached = run.provider.board_cache.get(key) if key is not None else None
+        if cached is not None:
+            lt, lh, lw = cached.shape[-3:]
+            blocks.append(
+                video_block(m, index=len(blocks), latent_t=lt, latent_h=lh, latent_w=lw)
+            )
+            run.fact("BOARD_ENCODING_REUSED", {"frames": int(frames.shape[0])})
+            return cached, None
         if streaming is None:
             rows, lt, lh, lw = minimax_h3_encode_reference_video_rows(
                 video_vae, frames, arch
@@ -404,6 +422,8 @@ def _encode_visual_reference(
                 {"material_index": m["material_index"], **streamed},
             )
         wire = to_wire(rows, int(lt), int(lh), int(lw))
+        if key is not None:
+            motion_guide.remember_encoding(run, key, wire)
         blocks.append(
             video_block(
                 m,
@@ -529,14 +549,15 @@ def _encode_visual_materials(inputs: _EncodeVisualMaterialsInputs) -> Any:
                             wire,
                         )
                     )
-                    name, work, unit, shape = cost
-                    run.cost(
-                        name,
-                        work=work,
-                        unit=unit,
-                        seconds=time.perf_counter() - item_started,
-                        **shape,
-                    )
+                    if cost is not None:
+                        name, work, unit, shape = cost
+                        run.cost(
+                            name,
+                            work=work,
+                            unit=unit,
+                            seconds=time.perf_counter() - item_started,
+                            **shape,
+                        )
                     done += 1
                     run.progress("encode_references", "items", done, total)
             run.provider.backend.synchronize()

@@ -13,7 +13,7 @@ import { reveal } from "@/components/ui/motion";
 import { StatusChip } from "@/components/workbench/StatusChip";
 import { t } from "@/i18n";
 import { editClips, trainingKeys } from "./api";
-import { clipRows, MASK_LABEL, rejectLabel, ROLE_LABEL, sources, type ClipRow } from "./model";
+import { clipRows, MASK_LABEL, pairs, rejectLabel, ROLE_LABEL, sources, type ClipRow } from "./model";
 
 type Filter = ClipRow["status"];
 const PAGE = 48;
@@ -47,6 +47,9 @@ function ClipCard({ clip, sourceLabel, editable, index, onEdit }: {
         <span aria-hidden>·</span>
         <span>{ROLE_LABEL[clip.role]}</span>
         {clip.start_seconds !== null ? <span className="machine">{`${clip.start_seconds.toFixed(1)} s`}</span> : null}
+        {clip.preference ? (
+          <StatusChip tone={clip.preference.side === "win" ? "success" : "warning"} label={clip.preference.side === "win" ? t("偏好") : t("不偏好")} title={clip.preference.pair} />
+        ) : null}
         {clip.status === "rejected" ? <StatusChip tone="neutral" label={rejectLabel(clip.reason)} /> : null}
         {clip.status !== "rejected"
           ? clip.masks.map((m) => {
@@ -75,7 +78,10 @@ function ClipCard({ clip, sourceLabel, editable, index, onEdit }: {
 export function ClipsTab({ job }: { job: LoraTraining }) {
   const client = useQueryClient();
   const rows = useMemo(() => clipRows(job), [job]);
-  const labels = useMemo(() => new Map(sources(job).map((s) => [s.source_id, s.label])), [job]);
+  const labels = useMemo(
+    () => new Map([...sources(job).map((s) => [s.source_id, s.label] as const), ...pairs(job).map((p) => [p.pair_id, p.label] as const)]),
+    [job],
+  );
   const [filter, setFilter] = useState<Filter>("train");
   const [shown, setShown] = useState(PAGE);
   const [error, setError] = useState<unknown>(null);

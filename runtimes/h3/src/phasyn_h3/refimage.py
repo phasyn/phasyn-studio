@@ -1,9 +1,7 @@
-"""Ref2VA reference image short edge: an explicit opt-in that changes only the pixels of the reference images.
+"""Ref2VA reference image short edge: an explicit route choice that changes only the pixels of the reference images.
 
-1024 is recommended for reference images whose short edge is at most 1024 px: Qwen and the VAE get the same, smaller
-pixels, and each image costs the DiT a quarter of the rows it costs at 2048. Omitted, null or 2048 keeps the pinned path
-and its bytes. Larger images are scaled down at 1024, which has not been compared with 2048. 736 and 768 do the same at
-the short side of a 1280x736 take and at the official reference-video short edge; like 1024 they are opt-in only.
+736 is recommended for new routes. The short edge may also be set to 768 or 1024.
+Omitting the value or setting it to null or 2048 keeps the original dimensions policy.
 """
 
 from __future__ import annotations
@@ -24,10 +22,8 @@ PARAMETER_SCHEMA: dict[str, Any] = {
     "type": ["integer", "null"],
     "enum": [None, *EXPERIMENTAL_IMAGE_SHORT_EDGES, 2048],
     "default": 2048,
-    "description": "Ref2VA reference_image short edge. 1024 is recommended for reference images whose short edge is at "
-    "most 1024 px: Qwen and the VAE get the same smaller pixels and each image costs the DiT a quarter of the rows. "
-    "Omitted/null/2048 keeps the pinned path; larger images are scaled down at 1024, which has not been compared. "
-    "736 and 768 are the same opt-in at a smaller short edge.",
+    "description": "Ref2VA reference_image short edge. 736 is recommended for new routes. "
+    "768 and 1024 are also supported. Omitted/null/2048 keeps the original policy. Requires a reference image.",
 }
 
 

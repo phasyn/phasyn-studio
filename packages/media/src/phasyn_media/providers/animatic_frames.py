@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 
 from phasyn_components import contracts
 from phasyn_components.errors import ComponentError
+from phasyn_components.previs import MAX_IMAGE_SOURCES, image_sources, validate_blocking
 
 
 if TYPE_CHECKING:
@@ -62,7 +63,11 @@ HEADER = _object(
         "height": POS,
         "depth": {"type": "boolean"},
         "scene": {"type": "object"},
-        "layer_sources": {"type": "array", "items": SOURCE, "maxItems": 256},
+        "layer_sources": {
+            "type": "array",
+            "items": SOURCE,
+            "maxItems": MAX_IMAGE_SOURCES,
+        },
         "audio": {
             "anyOf": [
                 {"type": "null"},
@@ -125,9 +130,8 @@ def _header(raw: bytes) -> Animation:
         raise ComponentError(
             "INVALID_ARGUMENT", "This exact project clock cannot be stored in MP4."
         )
-    expected = {
-        layer["item_id"] for layer in h["scene"]["layers"] if layer["kind"] == "image"
-    }
+    validate_blocking(h["scene"], h["shot_id"])
+    expected = image_sources(h["scene"], h["shot_id"])
     supplied = [item["item_id"] for item in h["layer_sources"]]
     if len(supplied) != len(set(supplied)) or expected != set(supplied):
         raise ComponentError(

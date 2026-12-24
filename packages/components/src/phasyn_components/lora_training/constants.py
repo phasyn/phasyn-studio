@@ -12,6 +12,7 @@ DATASET_TYPE = "lora.dataset.v1"
 REVIEWS_TYPE = "lora.reviews.v1"
 ENCODINGS_TYPE = "lora.encodings.v1"
 SOURCES_TYPE = "lora.sources.v1"
+PAIRS_TYPE = "lora.pairs.v1"
 LORA_FILE_TYPE = "h3.lora.peft.v1"
 REPORT_TYPE = "lora.training_report.v1"
 DIRECTION_TYPE = "text.prompt.v1"
@@ -30,8 +31,10 @@ SOURCE_ROLES = ("train", "heldout", "eval_only")
 evaluation references only (for example material that must not teach the model)."""
 
 PROVIDER_CLIPS = "media.lora_clips"
+PROVIDER_CUTOUT = "media.lora_cutout"
 PROVIDER_REVIEW = "qwen_vl.clip_review"
 PROVIDER_TRAIN = "h3.lora_train"
+PROVIDER_TARGET = "h3.lora_target"
 PROVIDER_REGISTER = "lora.register"
 PROVIDER_CONDITIONING = "h3.conditioning"
 PROVIDER_VIDEO_ENCODE = "h3.video_encode"
@@ -50,12 +53,15 @@ __all__ = [
     "ENCODINGS_TYPE",
     "LORA_FILE_TYPE",
     "MANIFEST_TYPE",
+    "PAIRS_TYPE",
     "PROVIDER_AUDIO_ENCODE",
     "PROVIDER_CLIPS",
     "PROVIDER_CONDITIONING",
+    "PROVIDER_CUTOUT",
     "PROVIDER_DIT",
     "PROVIDER_REGISTER",
     "PROVIDER_REVIEW",
+    "PROVIDER_TARGET",
     "PROVIDER_TRAIN",
     "PROVIDER_VIDEO_ENCODE",
     "REGISTERED_TYPE",

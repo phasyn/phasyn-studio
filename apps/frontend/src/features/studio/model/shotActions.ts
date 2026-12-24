@@ -16,7 +16,7 @@ export interface ShotMenuState {
   focus: "first" | "last";
 }
 
-export type ShotActionId = "openSource" | "openInEdit" | "duplicate" | "moveEarlier" | "moveLater" | "toggleTimeline" | "useTake" | "moreTakes" | "delete";
+export type ShotActionId = "openSource" | "openInEdit" | "duplicate" | "duplicateEmpty" | "moveEarlier" | "moveLater" | "toggleTimeline" | "useTake" | "moreTakes" | "delete";
 
 export interface ShotMenuEntry {
   id: ShotActionId;
@@ -91,6 +91,7 @@ export function shotMenuEntries({ project, shotId, position, placedCount, alt }:
     { id: "openSource", label: t("在監看器開啟"), disabledReason: null },
     { id: "openInEdit", label: t("在編輯中開啟"), disabledReason: offTimeline },
     { id: "duplicate", label: t("複製鏡頭"), disabledReason: duplicateBlockedReason(project) },
+    { id: "duplicateEmpty", label: t("複製鏡頭（不帶 take）"), disabledReason: duplicateBlockedReason(project) },
     { id: "moveEarlier", label: t("往前移"), shortcut: `${alt}+↑`, separatorBefore: true, disabledReason: offTimeline ?? (position === 0 ? t("已經是第一個鏡頭") : null) },
     { id: "moveLater", label: t("往後移"), shortcut: `${alt}+↓`, disabledReason: offTimeline ?? (position === placedCount - 1 ? t("已經是最後一個鏡頭") : null) },
     { id: "toggleTimeline", label: placed ? t("移出時間軸") : t("加入時間軸"), disabledReason: null },

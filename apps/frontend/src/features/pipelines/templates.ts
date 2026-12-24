@@ -2,7 +2,7 @@
 // 接線依各元件實際宣告的連接埠與 type_id 自動帶入（同型別才接），結果仍需使用者檢視。
 import type { ComponentDescriptor, Port } from "@/api/generated/contracts";
 import type { WireBinding, WirePipeline, WireStep } from "@/api/types";
-import { VARIANT_FL2VA, VARIANT_REF2VA } from "@/lib/h3Variant";
+import { RECOMMENDED_REFERENCE_IMAGE_SHORT_EDGE, VARIANT_FL2VA, VARIANT_REF2VA } from "@/lib/h3Variant";
 import { uniqueName } from "@/lib/ids";
 import { isRecord } from "@/lib/json";
 import { describeField, objectProperties } from "@/lib/schema";
@@ -49,10 +49,12 @@ export interface TemplateSpec {
   optionalInputs?: Record<string, string>;
   /** 預填的呼叫參數（只填 parameters_schema 有宣告的欄位）。 */
   parameterDefaults?: Record<string, Record<string, unknown>>;
+  /** 範本選定的呼叫參數：與 parameterDefaults 一樣只填有宣告的欄位，但優先於 provider 的 schema default。 */
+  parameterChoices?: Record<string, Record<string, unknown>>;
 }
 
 /** buildFromTemplate 實際讀取的欄位：不列在範本清單的單步驟草稿（例如 run 頁的正式解碼）也用同一個接線器。 */
-export type TemplateWiring = Pick<TemplateSpec, "inputNames" | "requiredInputs" | "optionalInputs" | "parameterDefaults">;
+export type TemplateWiring = Pick<TemplateSpec, "inputNames" | "requiredInputs" | "optionalInputs" | "parameterDefaults" | "parameterChoices">;
 
 // Qwen-Image 兩個範本共用的步驟與預填參數（與 examples/pipelines/t2i-local.json、i2i-local.json 相同；Image Studio
 // 依 provider 認出每一步的角色，生成時再以圖片的設定覆寫尺寸、步數、guidance 與 seed）
@@ -98,6 +100,9 @@ export const TEMPLATES: readonly TemplateSpec[] = [
     inputNames: { "text.prompt.v1": "prompt", [MATERIALS]: "materials" },
     requiredInputs: [MATERIALS],
     parameterDefaults: { conditioning: { task: "ref2va" } },
+    // 新的參考生成路由把參考圖預處理到短邊 736；
+    // provider 的 schema default 2048 是不填時的官方路徑，所以這裡要優先於它。
+    parameterChoices: { conditioning: { reference_image_short_edge: RECOMMENDED_REFERENCE_IMAGE_SHORT_EDGE } },
   },
   {
     id: "t2i",
@@ -153,18 +158,32 @@ export function templateById(id: TemplateId): TemplateSpec {
   return found;
 }
 
-/** 只保留 parameters_schema 有宣告的欄位；schema 有 default 時以 default 為準。 */
-function prefilledParameters(descriptor: ComponentDescriptor, wanted: Record<string, unknown> | undefined): Record<string, unknown> {
-  if (!wanted) return {};
+/**
+ * 只保留 parameters_schema 有宣告的欄位；wanted 的欄位在 schema 有 default 時以 default 為準，chosen 的欄位一律用範本的值
+ * （schema 有 enum 時值必須在其中，否則不填）。
+ */
+function prefilledParameters(
+  descriptor: ComponentDescriptor,
+  wanted: Record<string, unknown> | undefined,
+  chosen: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!wanted && !chosen) return {};
   const schema = descriptor.settings.parameters_schema;
   const root = isRecord(schema) ? schema : undefined;
   const properties = new Map(objectProperties(schema, root));
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(wanted)) {
+  for (const [key, value] of Object.entries(wanted ?? {})) {
     const property = properties.get(key);
     if (property === undefined) continue;
     const info = describeField(property, root);
     out[key] = info.hasDefault ? info.defaultValue : value;
+  }
+  for (const [key, value] of Object.entries(chosen ?? {})) {
+    const property = properties.get(key);
+    if (property === undefined) continue;
+    const allowed: unknown = isRecord(property) ? property["enum"] : undefined;
+    if (Array.isArray(allowed) && !allowed.includes(value)) continue;
+    out[key] = value;
   }
   return out;
 }
@@ -244,7 +263,7 @@ export function buildFromTemplate(
       node_id: descriptor.node_id,
       component_id: descriptor.component_id,
       inputs: bindings,
-      parameters: prefilledParameters(descriptor, spec.parameterDefaults?.[slot.id]),
+      parameters: prefilledParameters(descriptor, spec.parameterDefaults?.[slot.id], spec.parameterChoices?.[slot.id]),
     });
     for (const port of descriptor.inputs) {
       if (port.required && !bindings[port.name]) unresolved.push(`${slot.id}.${port.name}`);

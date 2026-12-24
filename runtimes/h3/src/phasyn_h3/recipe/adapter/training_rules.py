@@ -133,6 +133,14 @@ class Thermal:
         )
 
 
+OBJECTIVE_FLOW, OBJECTIVE_FLOW_DPO = "flow", "flow_dpo"
+
+
+def draw_pair(rng: random.Random, pairs: Sequence[tuple[int, int]]) -> tuple[int, int]:
+    """One (preferred, rejected) pair of sample indices, uniformly."""
+    return pairs[rng.randrange(len(pairs))]
+
+
 def args_digest(params: Mapping[str, Any], *, samples_digest: str) -> str:
     """The training identity a checkpoint must match before a resume (hyperparameters and data)."""
     keys = (
@@ -149,6 +157,9 @@ def args_digest(params: Mapping[str, Any], *, samples_digest: str) -> str:
         "w8_group",
     )
     doc = {k: params.get(k) for k in keys} | {"samples": samples_digest}
+    if params.get("objective", OBJECTIVE_FLOW) != OBJECTIVE_FLOW:
+        # added only for a non-default objective, so a plain run keeps the identity it had before
+        doc |= {"objective": params["objective"], "dpo_beta": params.get("dpo_beta")}
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -160,11 +171,14 @@ def lr_scale(step: int, warmup: int) -> float:
 __all__ = [
     "AUDIO_SHIFT",
     "CKPT_SCHEMA",
+    "OBJECTIVE_FLOW",
+    "OBJECTIVE_FLOW_DPO",
     "TARGET_KEYS",
     "VIDEO_SHIFT",
     "Thermal",
     "args_digest",
     "audio_window",
+    "draw_pair",
     "draw_source",
     "draw_window",
     "drift_report",

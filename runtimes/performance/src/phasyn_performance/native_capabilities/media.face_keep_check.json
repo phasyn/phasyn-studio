@@ -1,0 +1,204 @@
+{
+  "label": "Face-keep single-character check",
+  "kind": "media.face_keep_check",
+  "inputs": [
+    {
+      "name": "video_file",
+      "type_id": "media.video.v1",
+      "required": true,
+      "transport": "file",
+      "description": "Take to restore"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "video_file",
+      "type_id": "media.video.v1",
+      "required": true,
+      "transport": "file",
+      "description": "The same take, unchanged, once it passed"
+    },
+    {
+      "name": "report",
+      "type_id": "media.face_keep.v1",
+      "required": true,
+      "transport": "inline",
+      "description": "Measured head counts and face sizes"
+    }
+  ],
+  "parameters_schema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "settings_schema": {
+    "type": "object",
+    "properties": {
+      "load": {
+        "type": "object",
+        "properties": {
+          "model_path": {
+            "type": "string",
+            "description": "Node 本機模型路徑（使用者提供，不由主控下載）"
+          },
+          "model_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "cpu"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "maxLength": 16384,
+                "pattern": "^[^\\x00-\\x1f\\x7f]*$"
+              },
+              "resource_group": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id",
+              "resource_group"
+            ],
+            "additionalProperties": false
+          },
+          "precision": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "offload": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "part_overrides": {
+            "type": "array"
+          },
+          "provider_options": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "device",
+          "model_path"
+        ],
+        "additionalProperties": false
+      },
+      "invoke": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "recording": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "load",
+      "invoke",
+      "recording"
+    ],
+    "additionalProperties": false
+  },
+  "default_settings": {
+    "load": {
+      "device": {
+        "kind": "cpu",
+        "id": "cpu",
+        "resource_group": "cpu-performance"
+      },
+      "model_path": "/path/to/models/deepghs/anime-head-detect-v1.5-s.onnx"
+    },
+    "invoke": {},
+    "recording": {
+      "device_sample_hz": 2,
+      "publish_interval_ms": 1000,
+      "batch_max_events": 256,
+      "batch_max_bytes": 262144,
+      "queue_max_events": 8192,
+      "queue_max_bytes": 16777216,
+      "segment_bytes": 67108864,
+      "max_detail_bytes_per_recording": 2147483648,
+      "cuda_pending_event_pairs": 4096,
+      "trace_steps": [
+        0,
+        1
+      ],
+      "trace_parts": [],
+      "record_shapes": false,
+      "with_stack": false,
+      "capture_prompt": true,
+      "tensor_dump": false,
+      "capture_stderr": true,
+      "finite_scan": false,
+      "gpu_event_timing": true,
+      "log_level": "info",
+      "parts": [],
+      "steps": [],
+      "mode": "detailed"
+    }
+  },
+  "schema_version": "1.0",
+  "provider_id": "media.face_keep_check",
+  "entry_point": "phasyn_performance.face_keep_provider:FaceKeepCheckProvider",
+  "operations": [
+    "face_keep_check"
+  ],
+  "capability_version": "1.0.0",
+  "license": "Apache-2.0",
+  "models": [
+    {
+      "id": "deepghs/anime_head_detection",
+      "revision": "06604feee81983792a57c21081e539c0ae229833",
+      "license": "MIT",
+      "variants": [
+        "head_detect_v1.5_s"
+      ],
+      "files": [
+        {
+          "path": "anime-head-detect-v1.5-s.onnx",
+          "size_bytes": 44585396,
+          "sha256": "875086c29ae64013f5f02ee4d4aa5156bb3c23911ec99bdd169858f9e632117f"
+        }
+      ],
+      "file_scope": "Exactly one local model is verified by byte length and SHA-256 before loading."
+    }
+  ],
+  "resources": {
+    "devices": [
+      "cpu"
+    ],
+    "required_modules": [
+      "numpy",
+      "cv2"
+    ],
+    "executables": [
+      "ffmpeg",
+      "ffprobe"
+    ],
+    "vram_bytes": 0,
+    "memory_basis": "CPU inference on constant-frame-rate clips up to 900 frames; the composite keeps one byte per pixel per frame of face masks in its work directory."
+  },
+  "execution": {
+    "cache": "none",
+    "retry": "verify_stopped_first",
+    "cancellation": "cooperative",
+    "progress": [
+      "stage"
+    ],
+    "error_contract": "ComponentError",
+    "retry_condition": "Confirm the prior attempt stopped and inspect any published output before requesting another run."
+  }
+}
